@@ -23,38 +23,49 @@ import java.util.concurrent.TimeUnit;
  * <p>The data sets come from a {@link PersonalCellSource}: local files ({@link DirCellSource}) or the activity service
  * ({@link RemoteCellSource}).
  *
- * <p>An entry is reused until it has not been used for {@code ttlMillis}, the source says it changed, or more
- * than {@code maxEntries} users are held (least recently used goes first). Each entry holds two
- * bytes per graph edge (about 10 MB for Finland) plus the cells. A background sweep drops idle
- * entries even when no further request comes, so a user who stops routing frees the memory within
- * about {@code ttlMillis} plus one sweep interval.
+ * <p>An entry is reused until it has not been used for {@code ttlMillis}, its load started more than
+ * {@code maxAgeMillis} ago, the source says it changed, or more than {@code maxEntries} users are held (least recently
+ * used goes first). The maximum age makes a user who keeps routing reload (and so revalidate) the set now and then, so
+ * a deleted ride leaves memory within about that age (W65). Each entry holds two bytes per graph edge (about 10 MB for
+ * Finland) plus the cells. A background sweep drops idle and aged entries even when no further request comes, so a
+ * user who stops routing frees the memory within about {@code ttlMillis} plus one sweep interval.
+ *
+ * <p>Logs name the data set, never the user.
  */
 public final class PersonalStore implements AutoCloseable {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(PersonalStore.class);
+    /** {@code personal_routing.cache_max_minutes}' default. */
+    public static final long DEFAULT_MAX_AGE_MILLIS = 30 * 60_000L;
 
     private final PersonalCellSource source;
     private final BaseGraph graph;
     private final long ttlMillis;
+    private final long maxAgeMillis;
     private final int maxEntries;
     private final Map<String, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
     private final ScheduledExecutorService sweeper;
 
     public PersonalStore(Path cellsDir, BaseGraph graph, long ttlMillis, int maxEntries) {
-        this(new DirCellSource(cellsDir), graph, ttlMillis, maxEntries);
+        this(new DirCellSource(cellsDir), graph, ttlMillis, DEFAULT_MAX_AGE_MILLIS, maxEntries);
     }
 
     public PersonalStore(PersonalCellSource source, BaseGraph graph, long ttlMillis, int maxEntries) {
+        this(source, graph, ttlMillis, DEFAULT_MAX_AGE_MILLIS, maxEntries);
+    }
+
+    public PersonalStore(PersonalCellSource source, BaseGraph graph, long ttlMillis, long maxAgeMillis, int maxEntries) {
         this.source = source;
         this.graph = graph;
         this.ttlMillis = ttlMillis;
+        this.maxAgeMillis = maxAgeMillis;
         this.maxEntries = Math.max(1, maxEntries);
         this.sweeper = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "personal-store-sweep");
             t.setDaemon(true);
             return t;
         });
-        long every = sweepIntervalMillis(ttlMillis);
+        long every = sweepIntervalMillis(Math.min(ttlMillis, maxAgeMillis));
         sweeper.scheduleWithFixedDelay(this::sweep, every, every, TimeUnit.MILLISECONDS);
     }
 
@@ -63,15 +74,14 @@ public final class PersonalStore implements AutoCloseable {
         return Math.max(1_000, Math.min(60_000, ttlMillis / 5));
     }
 
-    /** Drops the entries idle for longer than the time to live, then lets the source tidy up; the sweeper calls it. */
+    /** Drops the entries idle for longer than the time to live or older than the maximum age; the sweeper calls it. */
     void sweep() {
         try {
             synchronized (this) {
                 evictExpired(System.currentTimeMillis());
             }
-            source.maintain();
         } catch (RuntimeException e) {
-            LOGGER.warn("personal: sweep failed", e);
+            LOGGER.warn("personal: sweep failed ({})", e.getClass().getSimpleName());
         }
     }
 
@@ -103,12 +113,20 @@ public final class PersonalStore implements AutoCloseable {
     private static final class Entry {
         final PersonalFamiliarity familiarity;
         final String version;
+        /** When its load started: an answer on its way during a delete gets no extra time. */
+        final long loadStarted;
         long lastUsed;
 
-        Entry(PersonalFamiliarity familiarity, String version) {
+        Entry(PersonalFamiliarity familiarity, String version, long loadStarted) {
             this.familiarity = familiarity;
             this.version = version;
+            this.loadStarted = loadStarted;
         }
+    }
+
+    /** The data set part of an entry's key ({@code user/set}); users never contain a slash. */
+    private static String setOf(String key) {
+        return key.substring(key.indexOf('/') + 1);
     }
 
     /** The user's familiarity, or {@code null} when the user has no such data set (routes as /route). */
@@ -131,12 +149,13 @@ public final class PersonalStore implements AutoCloseable {
                 entries.remove(key);
                 return null;
             }
-            Entry e = new Entry(new PersonalFamiliarity(loaded.cells, graph), loaded.version);
+            Entry e = new Entry(new PersonalFamiliarity(loaded.cells, graph), loaded.version, t0);
             e.lastUsed = System.currentTimeMillis();
             entries.put(key, e);
             while (entries.size() > maxEntries) {
                 Iterator<String> it = entries.keySet().iterator();
-                LOGGER.info("personal: dropping {} (store full)", it.next());
+                // it.next() must stay: it.remove() needs it
+                LOGGER.info("personal: dropping set {} (store full)", setOf(it.next()));
                 it.remove();
             }
             long ms = System.currentTimeMillis() - t0;
@@ -149,7 +168,8 @@ public final class PersonalStore implements AutoCloseable {
     public PersonalCells cells(String user, String cells) throws IOException {
         Lookup l = get(user, cells);
         if (l == null)
-            throw new IllegalArgumentException("No cell data '" + cells + "' for user '" + user + "'");
+            // no user id: the exception mapper logs this message
+            throw new IllegalArgumentException("No cell data '" + cells + "' for this user");
         return l.familiarity.getCells();
     }
 
@@ -160,9 +180,15 @@ public final class PersonalStore implements AutoCloseable {
 
     private void evictExpired(long now) {
         entries.entrySet().removeIf(en -> {
-            boolean old = now - en.getValue().lastUsed > ttlMillis;
-            if (old) LOGGER.info("personal: dropping {} (unused for {} min)", en.getKey(), ttlMillis / 60000);
-            return old;
+            if (now - en.getValue().lastUsed > ttlMillis) {
+                LOGGER.info("personal: dropping set {} (unused for {} min)", setOf(en.getKey()), ttlMillis / 60000);
+                return true;
+            }
+            if (now - en.getValue().loadStarted > maxAgeMillis) {
+                LOGGER.info("personal: dropping set {} (loaded {} min ago; reloaded at the next use)", setOf(en.getKey()), maxAgeMillis / 60000);
+                return true;
+            }
+            return false;
         });
     }
 }

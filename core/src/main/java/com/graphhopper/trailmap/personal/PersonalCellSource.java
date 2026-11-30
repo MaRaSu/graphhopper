@@ -31,8 +31,4 @@ public interface PersonalCellSource {
 
     /** The names of the user's data sets, sorted; empty if none. */
     List<String> dataSets(String user) throws IOException;
-
-    /** Housekeeping the store's background sweep calls now and then (e.g. a disk cache's eviction). */
-    default void maintain() {
-    }
 }

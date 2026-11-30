@@ -215,6 +215,16 @@ public class FixRouteCorpusTest {
 
     /** Owner verdicts (2026-09-29): the route must not turn back at any waypoint the fix added. */
     static final String[] NO_UTURN_VERDICTS = {"32997:1", "42235:0", "44932:14"};
+
+    /**
+     * Routes left out of the full-corpus gate on the Finland-only fixture dataset (FixRouteTestGraph.DATASET):
+     * all 15 are in Mallorca, Spain (by their waypoint coordinates), which the fixture does not contain, so their
+     * legs come back no_route there. Owner A35 (2026-10-31): "Just test on Finland for now"; lead_routing
+     * 2026-11-20 (W24). They still run with -Dfix.routes=… or on a -Dfix.graph that holds Spain.
+     */
+    static final java.util.Set<Long> NOT_ON_FINLAND_FIXTURE = java.util.Set.of(
+            42017L, 42019L, 42235L, 42830L, 42831L, 42833L, 44741L, 44932L,
+            45119L, 45162L, 45382L, 45779L, 45780L, 46187L, 87562L);
     static final Map<String, Integer> UTURNS_BY_LEG = new java.util.HashMap<>();
 
     static final double[] WALK = new double[2], UTURNS = new double[2];
@@ -380,7 +390,10 @@ public class FixRouteCorpusTest {
         String only = System.getProperty("fix.routes");
         List<Long> ids = new ArrayList<>();
         if (only != null && !only.isBlank()) for (String s : only.split(",")) ids.add(Long.parseLong(s.trim()));
-        else ids = FixRouteFixtures.allIds();
+        else {
+            ids = FixRouteFixtures.allIds();
+            if (FixRouteTestGraph.GRAPH_OVERRIDE == null) ids.removeIf(NOT_ON_FINLAND_FIXTURE::contains);
+        }
         new File(OUT_DIR).mkdirs();
 
         Map<String, Integer> firstTotals = new TreeMap<>(), secondTotals = new TreeMap<>(), causes = new TreeMap<>();

@@ -9,6 +9,7 @@ package com.graphhopper.trailmap.analysis.gravel.role;
 import com.graphhopper.routing.ev.BooleanEncodedValue;
 import com.graphhopper.routing.ev.EnumEncodedValue;
 import com.graphhopper.routing.ev.RoadClass;
+import com.graphhopper.routing.ev.UrbanDensity;
 import com.graphhopper.routing.ev.VehicleAccess;
 import com.graphhopper.routing.util.EncodingManager;
 import com.graphhopper.trailmap.analysis.gravel.GravelAnalysisConfig;
@@ -45,30 +46,48 @@ public class EdgeRoleClassifier {
     private final EnumEncodedValue<PredictedSurface> predictedSurfaceEnc;
     /** Trailmap bike access (BikeAccessParser). Null if the build does not carry it — gate disabled. */
     private final BooleanEncodedValue bikeAccessEnc;
+    /** GraphHopper urban density (rural/residential/city). Null unless the near-miss pass enabled it —
+     *  {@link #isNearMissCandidate} returns false when absent (the urban filter cannot be applied). */
+    private final EnumEncodedValue<UrbanDensity> urbanDensityEnc;
 
     public EdgeRoleClassifier(GravelAnalysisConfig config,
                               EnumEncodedValue<GravelScale> gravelScaleEnc,
                               EnumEncodedValue<RoadClass> roadClassEnc,
                               EnumEncodedValue<MtbScale> mtbScaleEnc,
                               EnumEncodedValue<PredictedSurface> predictedSurfaceEnc,
-                              BooleanEncodedValue bikeAccessEnc) {
+                              BooleanEncodedValue bikeAccessEnc,
+                              EnumEncodedValue<UrbanDensity> urbanDensityEnc) {
         this.config = config;
         this.gravelScaleEnc = gravelScaleEnc;
         this.roadClassEnc = roadClassEnc;
         this.mtbScaleEnc = mtbScaleEnc;
         this.predictedSurfaceEnc = predictedSurfaceEnc;
         this.bikeAccessEnc = bikeAccessEnc;
+        this.urbanDensityEnc = urbanDensityEnc;
     }
 
     /** Resolve EV handles from the encoding manager and build a classifier. */
     public static EdgeRoleClassifier create(GravelAnalysisConfig config, EncodingManager em) {
+        return create(config, em, GravelScale.KEY, MtbScale.KEY, PredictedSurface.KEY);
+    }
+
+    /**
+     * Same as {@link #create(GravelAnalysisConfig, EncodingManager)}, but reads gravel_scale, mtb_scale and
+     * predicted_surface from the named encoded values: the near-miss passes pass the OSM-only copies of an
+     * MTK graph ({@code GravelImportRegistry}). The cascade itself is unchanged.
+     */
+    public static EdgeRoleClassifier create(GravelAnalysisConfig config, EncodingManager em,
+                                            String gravelScaleKey, String mtbScaleKey,
+                                            String predictedSurfaceKey) {
         String bikeAccessKey = VehicleAccess.key("bike");
         return new EdgeRoleClassifier(config,
-                em.getEnumEncodedValue(GravelScale.KEY, GravelScale.class),
+                em.getEnumEncodedValue(gravelScaleKey, GravelScale.class),
                 em.getEnumEncodedValue(RoadClass.KEY, RoadClass.class),
-                em.getEnumEncodedValue(MtbScale.KEY, MtbScale.class),
-                em.getEnumEncodedValue(PredictedSurface.KEY, PredictedSurface.class),
-                em.hasEncodedValue(bikeAccessKey) ? em.getBooleanEncodedValue(bikeAccessKey) : null);
+                em.getEnumEncodedValue(mtbScaleKey, MtbScale.class),
+                em.getEnumEncodedValue(predictedSurfaceKey, PredictedSurface.class),
+                em.hasEncodedValue(bikeAccessKey) ? em.getBooleanEncodedValue(bikeAccessKey) : null,
+                em.hasEncodedValue(UrbanDensity.KEY)
+                        ? em.getEnumEncodedValue(UrbanDensity.KEY, UrbanDensity.class) : null);
     }
 
     public EdgeRole classify(EdgeIteratorState edge) {
@@ -106,6 +125,48 @@ public class EdgeRoleClassifier {
         if (config.excludedSurfaces.contains(edge.get(predictedSurfaceEnc)))
             return false;
         return config.connectorWeights.containsKey(edge.get(gravelScaleEnc));
+    }
+
+    /**
+     * Whether an edge is a <b>near-miss candidate</b> (BikeComplete): a way that would qualify as
+     * TARGET <i>except</i> its surface tag is missing. It passes the same quality clauses as TARGET
+     * ({@code gravel_scale ∈ targetGravelScales}, {@code mtb_scale ∉ mtbTrailScales}) but its {@code
+     * predicted_surface} is an ambiguous "surface missing" value ({@link
+     * GravelAnalysisConfig#candidateMissingSurfaces}, default {@code ASPHALT_OR_UNPAVED}) instead of a
+     * committed non-asphalt surface — so the baseline classifier puts it in ANCHOR, not TARGET. The
+     * {@code urban_density} gate ({@link GravelAnalysisConfig#candidateUrbanDensities}, default {@code
+     * RURAL}) drops urban asphalt streets that merely lack the tag.
+     *
+     * <p>Returns false when the {@code urban_density} encoded value is unavailable (the near-miss pass
+     * always enables it; without it the urban filter cannot be applied, so we flag nothing). The caller
+     * is expected to promote only edges the baseline classifier put in ANCHOR (excludes already-TARGET
+     * gravel and IGNORED pedestrian ways such as footways).</p>
+     */
+    public boolean isNearMissCandidate(EdgeIteratorState edge) {
+        if (urbanDensityEnc == null)
+            return false;
+        if (!isBikeTraversable(edge))
+            return false;
+        return config.targetGravelScales.contains(edge.get(gravelScaleEnc))
+                && !config.mtbTrailScales.contains(edge.get(mtbScaleEnc))
+                && config.candidateMissingSurfaces.contains(edge.get(predictedSurfaceEnc))
+                && config.candidateUrbanDensities.contains(edge.get(urbanDensityEnc));
+    }
+
+    /**
+     * Whether an edge is a near-miss <b>track candidate</b>: a {@code highway=track} whose {@code
+     * gravel_scale} is one of {@link GravelAnalysisConfig#candidateTrackGravelScales} (default {@code
+     * THREE} — an untagged track). Like {@link #isNearMissCandidate} this would-be gravel just misses
+     * TARGET for lack of surface info, but a track lands in a different band (ROUGH_GRAVEL / scale-THREE)
+     * than an ambiguous road, so it has its own predicate. Bike-traversable; <b>not</b> urban-gated (a
+     * track is rarely urban asphalt). The caller promotes only edges the baseline classifier put in
+     * ANCHOR (a {@code gravel_scale=FOUR} track is already IGNORED, so excluded).
+     */
+    public boolean isTrackCandidate(EdgeIteratorState edge) {
+        if (!isBikeTraversable(edge))
+            return false;
+        return edge.get(roadClassEnc) == RoadClass.TRACK
+                && config.candidateTrackGravelScales.contains(edge.get(gravelScaleEnc));
     }
 
     /** Classify from decoded values; testable without an edge. {@code roadClass} is unused

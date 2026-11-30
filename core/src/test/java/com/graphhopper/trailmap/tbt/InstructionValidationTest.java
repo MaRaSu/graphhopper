@@ -16,6 +16,7 @@ import com.graphhopper.ResponsePath;
 import com.graphhopper.storage.BaseGraph;
 import com.graphhopper.trailmap.TrailmapGraphHopper;
 import com.graphhopper.trailmap.shared.TrailmapImportRegistry;
+import com.graphhopper.trailmap.testdata.TestDatasets;
 import com.graphhopper.util.*;
 import com.graphhopper.util.DistanceCalcEarth;
 import com.graphhopper.util.details.PathDetail;
@@ -35,12 +36,11 @@ import static org.junit.jupiter.api.Assertions.*;
  * and fixed. The corresponding diagnostic test in RouteInstructionGeneratorTest
  * has the full debug output for each case.
  *
- * Requires the pre-built graph cache at ../../data/graph-cache.
+ * Runs on the Finland fixture dataset fi-2026-09-27 (docs/testing/DATASETS.md), resolved by TestDatasets.
  */
 public class InstructionValidationTest {
 
-    private static final String GRAPH_LOCATION = "../../data/graph-cache";
-    private static final String OSM_FILE = "../../data/finland_3.osm.pbf";
+    private static final String DATASET = "fi-2026-09-27";
     private static final String CONFIG_FILE = "../trailmap-config.yml";
 
     private static GraphHopper hopper;
@@ -48,9 +48,7 @@ public class InstructionValidationTest {
 
     @BeforeAll
     static void setup() throws Exception {
-        File graphDir = new File(GRAPH_LOCATION);
-        Assumptions.assumeTrue(graphDir.exists() && graphDir.isDirectory(),
-                "Graph cache not found at " + graphDir.getAbsolutePath() + " — skipping");
+        String graphLocation = TestDatasets.graph(DATASET).location;
 
         ObjectMapper yamlMapper = new ObjectMapper(new YAMLFactory());
         yamlMapper.setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
@@ -61,14 +59,14 @@ public class InstructionValidationTest {
         assertNotNull(ghNode, "trailmap-config.yml must have a 'graphhopper' top-level key");
 
         GraphHopperConfig config = yamlMapper.treeToValue(ghNode, GraphHopperConfig.class);
-        config.putObject("graph.location", GRAPH_LOCATION);
-        config.putObject("datareader.file", OSM_FILE);
+        config.putObject("graph.location", graphLocation);
 
         hopper = new TrailmapGraphHopper();
         hopper.setImportRegistry(new TrailmapImportRegistry());
         hopper.setAllowWrites(false);
         hopper.init(config);
         hopper.importOrLoad();
+        TestDatasets.assertDataDate(hopper, DATASET);
 
         BaseGraph baseGraph = hopper.getBaseGraph();
         EncodingManager encodingManager = hopper.getEncodingManager();

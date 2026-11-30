@@ -76,6 +76,12 @@ public class GravelOutputWriter {
             m.put("gravel_scale", a[0]);
             m.put("predicted_highway", a[1]);
             m.put("predicted_surface", a[2]);
+            // Optional 4th/5th attributes (near-miss candidates only): urban_density (rural vs
+            // residential) and candidate_kind (road_surface / track / connector_gravel / connector_way).
+            if (a.length > 3 && a[3] != null) m.put("urban_density", a[3]);
+            if (a.length > 4 && a[4] != null) m.put("candidate_kind", a[4]);
+            // Optional 6th (near-miss, MTK runs only): what routing takes from MTK on the way.
+            if (a.length > 5 && a[5] != null) m.put("mtk", a[5]);
             // "through" (case A: through-route, 2-vertex-connected to the road grid) vs "island"
             // (case B: standalone gravel cluster rescued by length). For downstream styling/PostGIS.
             String conn = connectivity.get(wid);

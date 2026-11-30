@@ -88,6 +88,83 @@ class GravelSegmentToolTampereTest {
         assertEquals("island", conn.get(743395639L), "Salmuksentie standalone loop -> island");
     }
 
+    /**
+     * The same extract under the V2 filter (spec §9.2). The predictions were written down BEFORE the
+     * run: every dead-end oracle stays dropped, the parking-loop case 329963439 stays dropped (its
+     * road loop is 63 m — far below both the legacy component floor and the V2 block floor), and
+     * Salmuksentie 743395639 stays an island. A flip here is investigated with why_way.sh, never
+     * re-blessed (spec §2.6).
+     */
+    @Test
+    void extractTampereUnderV2() throws Exception {
+        File pbf = new File(PBF);
+        assumeTrue(pbf.exists(), "tampere.osm.pbf not present — skipping real-extract run");
+
+        GravelAnalysisConfig cfg = new GravelAnalysisConfig();
+        cfg.gravelSizeThresholdM = 2000;
+        cfg.enableStandaloneRescue = true;
+        cfg.enableConnectors = false;               // same debug config as the legacy run above
+        cfg.filterAlgorithm = GravelAnalysisConfig.FilterAlgorithm.V2;
+        cfg.gridMinBlockLenM = 10_000;
+        cfg.accessMinComponentCyclicRoadM = 3_000;
+        cfg.validate();
+
+        // V2 closes permit edges from the gravel_permit encoded value (2026-11-30), which the shared
+        // data/tampere-analysis-gh cache predates: the V2 run imports its own graph under target/ (≈ 15 s, once)
+        // and writes its output there too, never into data/.
+        File graphDir = new File("target/tampere-analysis-permit-gh");
+        File outDir = new File("target/gravel-out-v2");
+        GravelSegmentTool.Stats st = GravelSegmentTool.run(cfg, PBF, graphDir.getAbsolutePath(), outDir);
+
+        Set<Long> qualifying = readWayIds(st.waysFile);
+        System.out.println("=== Tampere under V2 === qualifyingWays=" + st.qualifyingWays
+                + " logicalRoads=" + st.logicalRoads + " prunedNotNetwork=" + st.prunedNotNetwork);
+
+        assertFalse(qualifying.contains(41428429L), "Hirviniemenranta dead-end -> still dropped");
+        assertFalse(qualifying.contains(79735420L), "Kivivuorentie dead-end -> still dropped");
+        assertFalse(qualifying.contains(986643062L), "Haulaniementie dead-end -> still dropped");
+        assertFalse(qualifying.contains(41035427L), "Junkkarintie dead-end -> still dropped");
+        assertFalse(qualifying.contains(145212615L), "dead-end with tiny turnaround -> still dropped");
+        assertFalse(qualifying.contains(329963439L), "dead-end via the 63 m service loop -> still dropped");
+        assertFalse(qualifying.contains(670296455L), "access=private -> still not bike-traversable");
+        assertTrue(qualifying.contains(743395639L), "Salmuksentie still kept");
+
+        Map<Long, String> conn = readConnectivity(st.attrsFile);
+        assertEquals("island", conn.get(743395639L), "Salmuksentie still an island under V2");
+
+        // --- THE ONE ORACLE THAT FLIPS. Investigated with why_way.sh before being written down
+        //     (spec §2.6: a flip is investigated, never re-blessed):
+        //
+        //       legacy               keptA=0 keptB=0  standalone core    0 m  -> DROPPED
+        //       V2, carriers OFF     keptA=0 keptB=0  standalone core   61 m  -> DROPPED
+        //       V2, carriers ON      keptA=0 keptB=1  standalone core 5221 m  -> KEPT as island
+        //
+        //     Cause: Step 1 alone (gravel.v2_road_carriers). This cluster holds 5221 m of GRAVEL on
+        //     loops that close through non-grid roads; legacy counted none of it because it looked
+        //     for cycles in gravel only. It is not a through-route under V2 either (keptA stays 0) —
+        //     it is emitted as an island, which is what Step 1 was specified to do. Whether a 5.2 km
+        //     gravel island at the end of Kirjoniementie SHOULD be emitted is the owner's call; this
+        //     test pins the fact and its cause so neither can drift silently.
+        //
+        //       V2, carriers ON, tail prune ON (W54, 2026-11-20): w211468847 DROPPED (keptB 0/1) — a 115 m spur
+        //       from the island to a loop of 88 m gravel (w211468849) closing via a 158 m non-grid road
+        //       (w211468852); judged as an island its loops are < τ (goal §8). The island 211468837/27060485
+        //       stays kept, core 5221 m. Investigated with why_way.sh before and after (W54 runs), never
+        //       re-blessed. So the island is now pinned on Hirviniementie 211468837, the island's own loop way.
+        //       b5 V2 (port5, 2026-11-30; why_way on the permit-aware graph, connectors off): w211468837 KEPT, now
+        //       THROUGH (keptA 9/9): its gravel lies in a road+gravel biconnected block ≥ the 10 km floor, so its
+        //       vertices are grid by rule (c) (gravel_v2 A86 "roads do count", b5 reviewed by the owner on page v14).
+        //       Kept as before; the class changes from island to through.
+        assertTrue(qualifying.contains(211468837L),
+                "Kirjoniementie (Hirviniementie 211468837): kept under V2. Owner decision, see §11.");
+        assertEquals("through", conn.get(211468837L), "b5: through, its loops form a road+gravel block ≥ floor (c)");
+        assertFalse(qualifying.contains(211468847L),
+                "Kirjoniementie spur 211468847: a 115 m spur to an 88 m loop is a dead end (goal §8), V2 tail prune");
+        // Removed with the b5 V2 (port5, 2026-11-30): the W54/W55 cause pins that re-ran V2 with v2RoadCarriers,
+        // v2PruneTails and v2MinLoopGravelM toggled. Those levers no longer exist, so the causes they isolated cannot
+        // be switched off; the two oracles above (211468837 kept as an island, 211468847 dropped) stay.
+    }
+
     private static Map<Long, String> readConnectivity(File attrsFile) throws Exception {
         JsonNode ways = new ObjectMapper().readTree(attrsFile).get("ways");
         Map<Long, String> out = new HashMap<>();

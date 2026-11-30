@@ -359,6 +359,140 @@ public class TrailmapPersonalRouteAuthTest {
         assertThrows(NotFoundException.class, () -> r.dataSets("u1"));
     }
 
+    /** Codex v2 point 1 (contract C1): the previewer's missing-set error passes the exception mapper without the uid. */
+    @Test
+    void missingSetErrorThroughTheExceptionMapperNamesNoUid() throws Exception {
+        String uid = "dummyUidMapper7";
+        Path cellsDir = Files.createTempDirectory("personal-auth-cells");
+        Files.createDirectories(cellsDir.resolve(uid));
+        GraphHopperConfig c = new GraphHopperConfig();
+        c.putObject("personal_routing.cells_dir", cellsDir.toString()); // previewer mode
+        TrailmapPersonalRouteResource r = resource(c);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> logs = captureLogs();
+        ch.qos.logback.classic.Logger mapperLog = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(com.graphhopper.http.IllegalArgumentExceptionMapper.class);
+        ch.qos.logback.classic.Level level = mapperLog.getLevel();
+        mapperLog.setLevel(ch.qos.logback.classic.Level.INFO);
+        try {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> r.cells(uid, "nope", "7.4,43.7,7.5,43.8"));
+            Response rsp = new com.graphhopper.http.IllegalArgumentExceptionMapper().toResponse(e);
+            assertEquals(400, rsp.getStatus());
+            assertFalse(om.writeValueAsString(rsp.getEntity()).contains(uid), "uid in the answer");
+            assertTrue(logs.list.stream().anyMatch(x -> x.getFormattedMessage().startsWith("bad request")), "the mapper logged");
+            for (ch.qos.logback.classic.spi.ILoggingEvent x : logs.list) {
+                String m = x.getFormattedMessage() + (x.getThrowableProxy() == null ? "" : x.getThrowableProxy().getMessage());
+                assertFalse(m.contains(uid), "uid in log: " + m);
+            }
+        } finally {
+            mapperLog.setLevel(level);
+            releaseLogs(logs);
+            Helper.removeDir(cellsDir.toFile());
+        }
+    }
+
+    /** P3d / contract C4: a value that is not a whole number in range gives the default and one ERROR; never a stop. */
+    @Test
+    void badCacheSettingsFallBackToTheDefaultWithAnError() {
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> logs = captureLogs();
+        try {
+            Object[] bad = {0, -3, "7", 99_999_999_999L, new java.math.BigInteger("99999999999999999999999"), 7.0};
+            for (Object v : bad) {
+                GraphHopperConfig c = new GraphHopperConfig();
+                c.putObject("personal_routing.cells_disk_days", v);
+                c.putObject("personal_routing.cells_disk_mb", v);
+                c.putObject("personal_routing.cache_max_minutes", v);
+                assertEquals(7, TrailmapPersonalCellsStart.diskDays(c), "days " + v);
+                assertEquals(512, TrailmapPersonalCellsStart.diskMb(c), "mb " + v);
+                assertEquals(30, TrailmapPersonalCellsStart.cacheMaxMinutes(c), "minutes " + v);
+            }
+            GraphHopperConfig over = new GraphHopperConfig();
+            over.putObject("personal_routing.cells_disk_days", 365); // above 7 needs a code change
+            over.putObject("personal_routing.cells_disk_mb", 10_241);
+            over.putObject("personal_routing.cache_max_minutes", 61);
+            assertEquals(7, TrailmapPersonalCellsStart.diskDays(over));
+            assertEquals(512, TrailmapPersonalCellsStart.diskMb(over));
+            assertEquals(30, TrailmapPersonalCellsStart.cacheMaxMinutes(over));
+            assertTrue(logs.list.stream().filter(e -> e.getLevel() == ch.qos.logback.classic.Level.ERROR
+                    && e.getFormattedMessage().contains("cells_disk_days")).count() >= bad.length);
+            GraphHopperConfig ok = new GraphHopperConfig();
+            ok.putObject("personal_routing.cells_disk_days", 3);
+            ok.putObject("personal_routing.cells_disk_mb", 10_240);
+            ok.putObject("personal_routing.cache_max_minutes", 60);
+            assertEquals(3, TrailmapPersonalCellsStart.diskDays(ok));
+            assertEquals(10_240L * 1024 * 1024, TrailmapPersonalCellsStart.diskMb(ok) * 1024 * 1024, "64-bit bytes");
+            assertEquals(60, TrailmapPersonalCellsStart.cacheMaxMinutes(ok));
+            // a wrong value never stops personal routing
+            GraphHopperConfig c = productionLike();
+            c.putObject("personal_routing.cells_disk_days", 365);
+            assertEquals(200, assertDoesNotThrow(() -> resource(c).doPost(request(Map.of()), null)).getStatus());
+        } finally {
+            releaseLogs(logs);
+        }
+    }
+
+    /** Contract C2: other settings for the same directory close the old cache first; its later operations do nothing. */
+    @Test
+    void aReplacedDiskCacheIsClosedBeforeTheNewOneIsUsed() throws Exception {
+        Path d = Files.createTempDirectory("personal-auth-replace");
+        try {
+            GraphHopperConfig c = new GraphHopperConfig();
+            c.putObject("personal_routing.cells_disk_dir", d.toString());
+            com.graphhopper.trailmap.personal.CellDiskCache first = TrailmapPersonalCellsStart.diskCache(c);
+            assertSame(first, TrailmapPersonalCellsStart.diskCache(c), "same settings: same instance");
+            c.putObject("personal_routing.cells_disk_days", 3);
+            com.graphhopper.trailmap.personal.CellDiskCache second = TrailmapPersonalCellsStart.diskCache(c);
+            assertNotSame(first, second);
+            assertTrue(first.isClosed());
+            assertFalse(first.write("u1", "s", new byte[]{1}, "\"e\""), "the old one keeps nothing");
+            assertEquals(3L * 86_400_000L, second.maxAgeMillis());
+            TrailmapPersonalCellsStart.release(second);
+            assertTrue(second.isClosed());
+        } finally {
+            Helper.removeDir(d.toFile());
+        }
+    }
+
+    /** Contract C5: a failure in discovery, registration or the start event never reaches Jersey (the server starts). */
+    @Test
+    void theStartHookContainsEveryFailure() {
+        jakarta.ws.rs.core.FeatureContext broken = (jakarta.ws.rs.core.FeatureContext) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class[]{jakarta.ws.rs.core.FeatureContext.class}, (p, m, a) -> {
+                    throw new IllegalStateException("registration fails");
+                });
+        assertDoesNotThrow(() -> new TrailmapPersonalCellsStart().configure(broken));
+        org.glassfish.jersey.internal.inject.InjectionManager im = (org.glassfish.jersey.internal.inject.InjectionManager) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class[]{org.glassfish.jersey.internal.inject.InjectionManager.class}, (p, m, a) -> {
+                    throw new IllegalStateException("lookup fails");
+                });
+        TrailmapPersonalCellsStart.StartListener l = new TrailmapPersonalCellsStart.StartListener(im);
+        for (org.glassfish.jersey.server.monitoring.ApplicationEvent.Type t : org.glassfish.jersey.server.monitoring.ApplicationEvent.Type.values())
+            assertDoesNotThrow(() -> l.onEvent((org.glassfish.jersey.server.monitoring.ApplicationEvent) Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class[]{org.glassfish.jersey.server.monitoring.ApplicationEvent.class},
+                    (p, m, a) -> m.getName().equals("getType") ? t : null)), t.name());
+    }
+
+    /** Critical (b)(ii) at the resource: an empty secret is 503 here, but the disk clean-up runs anyway. */
+    @Test
+    void anEmptySecretStillCleansTheDisk() throws Exception {
+        Path d = Files.createTempDirectory("personal-auth-nosecret");
+        try {
+            Path u = Files.createDirectories(d.resolve("dummyUidOld"));
+            for (String f : new String[]{"a.csv.gz", "a.meta"}) {
+                Files.writeString(u.resolve(f), "x");
+                Files.setLastModifiedTime(u.resolve(f), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 8 * 86_400_000L));
+            }
+            GraphHopperConfig c = productionLike();
+            c.putObject("personal_routing.cells_disk_dir", d.toString());
+            c.putObject("personal_routing.cells_secret_env", "GH_CELLS_SECRET_NOT_SET_IN_TESTS");
+            assertEquals(503, status(() -> resource(c).doPost(request(Map.of("personal_mode", "favor", "personal_cells", "test")), token("u1"))));
+            long deadline = System.currentTimeMillis() + 5_000;
+            while (Files.exists(u) && System.currentTimeMillis() < deadline)
+                Thread.onSpinWait();
+            assertFalse(Files.exists(u), "expired files and their folder are gone");
+        } finally {
+            Helper.removeDir(d.toFile());
+        }
+    }
+
     @Test
     void bothSourcesIsAConfigError() {
         GraphHopperConfig c = productionLike();

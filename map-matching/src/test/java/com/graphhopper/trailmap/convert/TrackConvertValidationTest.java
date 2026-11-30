@@ -12,6 +12,7 @@ import com.graphhopper.matching.MatchResult;
 import com.graphhopper.matching.Observation;
 import com.graphhopper.trailmap.TrailmapGraphHopper;
 import com.graphhopper.trailmap.shared.TrailmapImportRegistry;
+import com.graphhopper.trailmap.testdata.TestDatasets;
 import com.graphhopper.util.PMap;
 import com.graphhopper.util.PointList;
 import com.graphhopper.util.shapes.GHPoint;
@@ -56,12 +57,13 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>Intentional behavior change: rewrite the fixture entry (re-record from a diagnostic
  *       run) and add a {@code notes} explaining why the baseline moved.</li>
  * </ul>
+ *
+ * <p>Runs on the Finland fixture dataset fi-2026-09-27 (docs/testing/DATASETS.md), resolved by TestDatasets.
  */
 public class TrackConvertValidationTest {
 
     // Paths relative to map-matching/ (Maven working directory)
-    private static final String GRAPH_LOCATION = "../../data/graph-cache";
-    private static final String OSM_FILE = "../../data/finland_4.osm.pbf";
+    private static final String DATASET = "fi-2026-09-27";
     private static final String CONFIG_FILE = "../trailmap-config.yml";
     private static final String FIXTURE_FILE = "../../data/gpx-for-testing/test_cases.json";
 
@@ -69,9 +71,7 @@ public class TrackConvertValidationTest {
 
     @BeforeAll
     static void setup() throws Exception {
-        File graphDir = new File(GRAPH_LOCATION);
-        Assumptions.assumeTrue(graphDir.exists() && graphDir.isDirectory(),
-                "Graph cache not found — skipping convert validation");
+        String graphLocation = TestDatasets.graph(DATASET).location;
 
         File fixture = new File(FIXTURE_FILE);
         Assumptions.assumeTrue(fixture.exists() && fixture.isFile(),
@@ -86,14 +86,14 @@ public class TrackConvertValidationTest {
         assertNotNull(ghNode);
 
         GraphHopperConfig config = yamlMapper.treeToValue(ghNode, GraphHopperConfig.class);
-        config.putObject("graph.location", GRAPH_LOCATION);
-        config.putObject("datareader.file", OSM_FILE);
+        config.putObject("graph.location", graphLocation);
 
         hopper = new TrailmapGraphHopper();
         hopper.setImportRegistry(new TrailmapImportRegistry());
         hopper.setAllowWrites(false);
         hopper.init(config);
         hopper.importOrLoad();
+        TestDatasets.assertDataDate(hopper, DATASET);
     }
 
     @AfterAll

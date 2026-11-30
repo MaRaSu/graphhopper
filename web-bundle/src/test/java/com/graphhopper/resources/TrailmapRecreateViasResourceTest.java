@@ -37,7 +37,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * missing metres. Unflagged misses fail.
  *
  * <p>Runs only with {@code -Dbon.root=ABS/routing_v2 [-Dbon.graph=ABS/graphClone]} (skipped when unset), cells from
- * the config's {@code personal_routing.cells_dir}. {@code -Drv.all=true} runs every leg × mode × algorithm and prints
+ * {@code -Dbon.cells=ABS/cells}, default {@code <bon.root>/../../user-dw/data/cells}. {@code -Drv.all=true} runs every leg × mode × algorithm and prints
  * vias per path and the pinning time; {@code -Drv.out=FILE} writes the per-path results as JSON.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -64,6 +64,8 @@ public class TrailmapRecreateViasResourceTest {
         config.putObject("graph.location", GRAPH);
         config.putObject("graph.elevation.cache_dir", ROOT + "/data/loop/elevation");
         config.putObject("datareader.file", "");
+        // the dev config leaves cells_dir unset (no cells on gh-test); the owner's cells, overridable
+        config.putObject("personal_routing.cells_dir", System.getProperty("bon.cells", ROOT + "/../../user-dw/data/cells"));
         return config;
     }
 

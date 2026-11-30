@@ -42,7 +42,7 @@ import com.graphhopper.trailmap.analysis.gravel.role.EdgeRole;
  * (its single S-edge) and is correctly NOT 2-edge-connected, while a through-route between two
  * anchors forms a real cycle with S and is.</p>
  */
-public class GravelNetworkFilter {
+public class GravelNetworkFilter implements NetworkFilter {
 
     private final AnalysisGraph g;
     /** τ — the minimum looped-core length for a standalone gravel cluster to survive (goal §7). */
@@ -74,12 +74,20 @@ public class GravelNetworkFilter {
          *  standalone gravel component the node belongs to. Null when standalone rescue did not run. */
         public final boolean[] standaloneCore;
         public final double[] standaloneCoreLenByNode;
+        /** V2 block/carrier/exit diagnostics; {@code null} when produced by this (legacy) filter. */
+        public final V2Info v2;
         Verdict(boolean[] road, boolean[] gravel, boolean[] gridEdge, boolean[] keptA, boolean[] keptB,
                 boolean[] standaloneCore, double[] standaloneCoreLenByNode) {
+            this(road, gravel, gridEdge, keptA, keptB, standaloneCore, standaloneCoreLenByNode, null);
+        }
+        public Verdict(boolean[] road, boolean[] gravel, boolean[] gridEdge, boolean[] keptA,
+                       boolean[] keptB, boolean[] standaloneCore, double[] standaloneCoreLenByNode,
+                       V2Info v2) {
             this.road = road; this.gravel = gravel; this.gridEdge = gridEdge;
             this.keptA = keptA; this.keptB = keptB;
             this.standaloneCore = standaloneCore;
             this.standaloneCoreLenByNode = standaloneCoreLenByNode;
+            this.v2 = v2;
         }
     }
 

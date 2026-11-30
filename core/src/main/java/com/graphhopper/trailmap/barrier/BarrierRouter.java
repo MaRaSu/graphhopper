@@ -1,5 +1,6 @@
 package com.graphhopper.trailmap.barrier;
 
+import com.carrotsearch.hppc.IntArrayList;
 import com.graphhopper.GHRequest;
 import com.graphhopper.GHResponse;
 import com.graphhopper.ResponsePath;
@@ -8,8 +9,11 @@ import com.graphhopper.routing.*;
 import com.graphhopper.routing.ev.BooleanEncodedValue;
 import com.graphhopper.routing.ev.EncodedValueLookup;
 import com.graphhopper.routing.ev.EnumEncodedValue;
+import com.graphhopper.routing.ev.Subnetwork;
 import com.graphhopper.routing.lm.LandmarkStorage;
 import com.graphhopper.routing.querygraph.QueryGraph;
+import com.graphhopper.routing.querygraph.VirtualEdgeIteratorState;
+import com.graphhopper.trailmap.personal.RecreateVias;
 import com.graphhopper.routing.util.DefaultSnapFilter;
 import com.graphhopper.routing.util.DirectedEdgeFilter;
 import com.graphhopper.routing.util.EdgeFilter;
@@ -38,8 +42,8 @@ import static com.graphhopper.util.Parameters.Algorithms.ROUND_TRIP;
  * <li>route points snap on {@code <profile>_subnetwork_b}, so a point behind a barrier stays where it is;</li>
  * <li>a heading snap that would land on the other side of a closed barrier than the plain snap is dropped;</li>
  * <li>when no connection exists, the request is searched again with ASK barriers open at
- * {@link BarrierPassWeighting#CROSSING_WEIGHT}; the path is returned with its crossings (W1 / W2, 12.5 m either side)
- * in {@code hints.barriers}. If that fails too and a route exists through a REFUSE barrier, the answer is a
+ * {@link BarrierPassWeighting#CROSSING_WEIGHT}; the path is returned with its crossings (W1 / W2, 12.5 m either side,
+ * 25 m shared when one side is short) in {@code hints.barriers}. If that fails too and a route exists through a REFUSE barrier, the answer is a
  * {@link BarrierRefusedException} naming the barrier;</li>
  * <li>every path through a NOTICE barrier (opening hours) lists it in {@code hints.barriers.paths[i].notices}.</li>
  * </ol>
@@ -52,6 +56,17 @@ public class BarrierRouter extends Router {
     /** internal: which barrier classes the solver opens (none | ask | ask_refuse) */
     static final String PASS_HINT = "barriers.internal_pass";
     static final double HALF_CROSSING_M = 12.5, GROUP_M = 25, JUNCTION_GAP_M = 2, NOTICE_M = 1.0;
+    /** W35: the least distance of W1 / W2 from their barrier (owner's lever, A55; proposed 1 m). */
+    static final double MIN_W_M = 1.0;
+    /** W37: the W1–W2 distance along the path the two sides share (owner: 25 m, so the two waypoints show apart). */
+    static final double CROSSING_M = 2 * HALF_CROSSING_M;
+    /**
+     * W37 step 2: an even pair whose W1 or W2 sits past a junction is used only if the path between them stays within
+     * this many metres of the straight W1–W2 line ("on a straight road I expect a even pair", owner A56; value: A58).
+     */
+    static final double EVEN_MAX_CORNER_M = 3;
+    /** internal: marks the app's re-create pieces the server routes itself for the even-pair check (no check inside) */
+    static final String PIECE_HINT = "barriers.internal_piece";
     static final double HEADING_GUARD_M = 50;
 
     private final BarrierTable table;
@@ -202,6 +217,12 @@ public class BarrierRouter extends Router {
             return barrierEnc != null && BarrierClass.KEY_FOOT.equals(barrierEnc.getName()) ? "foot" : "bike";
         }
 
+        /** The import's island marking with barriers closed ({@code <profile>_subnetwork}), or null. */
+        BooleanEncodedValue islandEnc() {
+            String key = Subnetwork.key(profile.getName());
+            return lookup.hasEncodedValue(key) ? lookup.getBooleanEncodedValue(key) : null;
+        }
+
         Set<BarrierClass> crossable() {
             if ("ask".equals(pass))
                 return EnumSet.of(BarrierClass.ASK);
@@ -277,10 +298,11 @@ public class BarrierRouter extends Router {
             List<Map<String, Object>> crossings = new ArrayList<>();
             Map<String, Object> refusal = null;
             for (int leg = 0; leg < result.paths.size(); leg++) {
-                for (Map<String, Object> c : crossingsOfLeg(result.paths.get(leg), queryGraph, bs.barrierEnc, crossable, mode, leg)) {
+                for (Map<String, Object> c : crossingsOfLeg(request, result.paths.get(leg), queryGraph, bs.barrierEnc,
+                        crossable, mode, leg)) {
                     if ("refuse".equals(c.get("class"))) {
                         if (refusal == null)
-                            refusal = refusalOf(c, leg);
+                            refusal = refusalOf(c, leg, startIsBehind(snaps, leg, bs.islandEnc()));
                     } else {
                         crossings.add(c);
                     }
@@ -425,6 +447,7 @@ public class BarrierRouter extends Router {
         final List<double[]> pts = new ArrayList<>(); // lat, lon, cumulative m
         final List<Double> junctions = new ArrayList<>();
         final List<double[]> barriers = new ArrayList<>(); // position m, edge index in edges
+        final List<Double> edgeEnd = new ArrayList<>(); // cumulative m at the end of each edge
         final List<EdgeIteratorState> edges;
         double length;
 
@@ -463,6 +486,7 @@ public class BarrierRouter extends Router {
                 s += DIST_EARTH.calcDist(pl.getLat(i - 1), pl.getLon(i - 1), pl.getLat(i), pl.getLon(i));
                 leg.pts.add(new double[]{pl.getLat(i), pl.getLon(i), s});
             }
+            leg.edgeEnd.add(s);
             int adj = edge.getAdjNode();
             if (e < leg.edges.size() - 1 && adj < baseNodes && degree(explorer, adj) >= 3)
                 leg.junctions.add(s);
@@ -479,8 +503,9 @@ public class BarrierRouter extends Router {
         return d;
     }
 
-    private List<Map<String, Object>> crossingsOfLeg(Path path, QueryGraph queryGraph, EnumEncodedValue<BarrierClass> enc,
-                                                     Set<BarrierClass> crossable, String mode, int legIndex) {
+    private List<Map<String, Object>> crossingsOfLeg(GHRequest request, Path path, QueryGraph queryGraph,
+                                                     EnumEncodedValue<BarrierClass> enc, Set<BarrierClass> crossable,
+                                                     String mode, int legIndex) {
         List<Map<String, Object>> out = new ArrayList<>();
         Leg leg = legOf(path, queryGraph, enc, crossable);
         if (leg.barriers.isEmpty())
@@ -507,6 +532,21 @@ public class BarrierRouter extends Router {
             }
             double w1 = place(first, back, backIsJunction, -1);
             double w2 = place(last, fwd, fwdIsJunction, +1);
+            // W37: a side cut short gives the rest of the 25 m to the other side, along that side's own road only
+            double prevLast = i > 0 ? leg.barriers.get(i - 1)[0] : Double.NEGATIVE_INFINITY;
+            double nextFirst = j + 1 < leg.barriers.size() ? leg.barriers.get(j + 1)[0] : Double.POSITIVE_INFINITY;
+            double[] shared = share(w1, w2, outerLimit(w1, back, backIsJunction, (prevLast + first) / 2, -1),
+                    outerLimit(w2, fwd, fwdIsJunction, (last + nextFirst) / 2, +1));
+            w1 = shared[0];
+            w2 = shared[1];
+            // W37 step 2: the even pair where the app's re-create is checked to stay exact (only crossing of its leg)
+            if (i == 0 && j == leg.barriers.size() - 1 && !request.getHints().has(PIECE_HINT)) {
+                double[] even = evenPair(request, legIndex, leg, first, last, w2 - w1);
+                if (even != null) {
+                    w1 = even[0];
+                    w2 = even[1];
+                }
+            }
             List<Map<String, Object>> barriers = new ArrayList<>();
             BarrierClass cls = BarrierClass.ASK;
             List<String> reasons = new ArrayList<>();
@@ -551,7 +591,7 @@ public class BarrierRouter extends Router {
     /**
      * W1 (dir -1) or W2 (dir +1): 12.5 m from the barrier along the leg, but never past the nearest junction (2 m
      * before it) and never past the leg's end (then the route point itself). If a junction is closer than 2 m, half
-     * way to it.
+     * way to it. Before a junction, at least MIN_W_M from the barrier unless that is past half way to the junction (W35).
      */
     static double place(double barrier, double limit, boolean limitIsJunction, int dir) {
         double want = barrier + dir * HALF_CROSSING_M;
@@ -560,10 +600,190 @@ public class BarrierRouter extends Router {
         double stop = limit - dir * JUNCTION_GAP_M;
         if (dir < 0 ? stop >= barrier : stop <= barrier)
             return (barrier + limit) / 2;
-        return dir < 0 ? Math.max(want, stop) : Math.min(want, stop);
+        double w = dir < 0 ? Math.max(want, stop) : Math.min(want, stop);
+        // W35: with the junction 2-3 m away, "2 m before it" puts W 0-1 m from the barrier; at ~0 m W sits on the barrier
+        // point, whose 0 m edge has a node on each side, so the piece the app routes to W can snap across and cross the
+        // barrier itself. So W is at least MIN_W_M from the barrier, and never past half way to the junction (a W on the
+        // junction node can be reached from another branch, and the piece would not re-create the path).
+        double floor = barrier + dir * Math.min(MIN_W_M, Math.abs(limit - barrier) / 2);
+        return dir < 0 ? Math.min(w, floor) : Math.max(w, floor);
     }
 
-    private Map<String, Object> refusalOf(Map<String, Object> crossing, int leg) {
+    /**
+     * W37: how far out (leg metres) W1 (dir -1) or W2 (dir +1), now at w, may move and stay on the barrier's own road:
+     * 2 m before its junction (never inward of w), else the leg's end (then W is the route point), and never past half
+     * way to the neighbouring crossing's barrier on the same leg (middle). Past a junction W would sit on an edge reachable
+     * from both ends, and the app's plain /route to W1 (from W2) could take another way than the path (owner A55, W37).
+     */
+    static double outerLimit(double w, double limit, boolean limitIsJunction, double middle, int dir) {
+        boolean junction = limitIsJunction && (dir < 0 ? limit >= middle : limit <= middle);
+        double end = dir < 0 ? Math.max(limit, middle) : Math.min(limit, middle);
+        if (!junction)
+            return end;
+        double stop = end - dir * JUNCTION_GAP_M;
+        return dir < 0 ? Math.min(w, stop) : Math.max(w, stop);
+    }
+
+    /**
+     * W37: W1 / W2 together CROSSING_M apart along the path where the roads allow it (owner A55: two waypoints far
+     * enough apart on the map). The shortfall goes to W2 up to max2, the rest to W1 down to min1.
+     */
+    static double[] share(double w1, double w2, double min1, double max2) {
+        double deficit = CROSSING_M - (w2 - w1);
+        if (deficit <= 0)
+            return new double[]{w1, w2};
+        double d2 = Math.min(Math.max(0, max2 - w2), deficit);
+        double d1 = Math.min(Math.max(0, w1 - min1), deficit - d2);
+        return new double[]{w1 - d1, w2 + d2};
+    }
+
+    /**
+     * W37 step 2 (owner A56: "Uneven pair is ok if no "even pair" can be easily done. On a straight road I expect a
+     * even pair."): W1 / W2 12.5 m either side even where that puts one past a junction, when
+     * <ul>
+     * <li>neither is the route point or within 2 m of a junction (a W in that band goes 2 m past the junction when the
+     * junction is the nearer one, else stays 2 m before it; on the junction node a piece can arrive from another
+     * branch, W35);</li>
+     * <li>the path between them strays at most EVEN_MAX_CORNER_M from the straight line (the direct segment would cut
+     * the corner otherwise);</li>
+     * <li>the app's own re-create, which the server runs here: plain /route + flag from the leg's start to W1 and from
+     * W2 to the leg's end, gives exactly the path's edges before W1 and after W2, with no crossing of its own. On the
+     * barrier's own road that holds by construction (the only way in or out is through the junction); past a junction
+     * turn costs can make the plain route arrive from the other end, so it is checked.</li>
+     * </ul>
+     * The even pair is never shorter than step 1's pair (sharedM). Null when the pair is not used: then the step 1
+     * points stand (on the barrier's own roads, possibly uneven).
+     */
+    private double[] evenPair(GHRequest request, int legIndex, Leg leg, double first, double last, double sharedM) {
+        double e1 = outOfJunctionBand(first - HALF_CROSSING_M, first, -1, leg.junctions);
+        double e2 = outOfJunctionBand(last + HALF_CROSSING_M, last, +1, leg.junctions);
+        if (e1 <= 0 || e2 >= leg.length || e2 - e1 < sharedM - 0.05)
+            return null; // a route point closer, or the band left the pair shorter than step 1's
+        boolean past1 = junctionBetween(leg.junctions, e1, first), past2 = junctionBetween(leg.junctions, last, e2);
+        if (!past1 && !past2)
+            return null; // both on the barrier's own roads: place() and share() already gave the pair
+        if (cornerCut(leg, e1, e2) > EVEN_MAX_CORNER_M)
+            return null;
+        BarrierRouter plain = new BarrierRouter(graph, encodingManager, locationIndex, profilesByName,
+                pathDetailsBuilderFactory, translationMap, routerConfig, weightingFactory, chGraphs, landmarks, table);
+        if (past1) {
+            List<Double> headings = request.getHeadings();
+            Double h = headings.size() > legIndex ? headings.get(legIndex) : null;
+            IntArrayList want = edgeIds(leg.edges.subList(0, edgeAt(leg, e1) + 1));
+            if (!want.equals(piece(plain, request, request.getPoints().get(legIndex), leg.at(e1), h)))
+                return null;
+        }
+        if (past2) {
+            IntArrayList want = edgeIds(leg.edges.subList(edgeAt(leg, e2), leg.edges.size()));
+            if (!want.equals(piece(plain, request, leg.at(e2), request.getPoints().get(legIndex + 1), null)))
+                return null;
+        }
+        return new double[]{e1, e2};
+    }
+
+    /** s moved out of the 2 m band of a junction: past it if the junction is nearer the barrier, else before it */
+    static double outOfJunctionBand(double s, double barrier, int dir, List<Double> junctions) {
+        for (int round = 0; round < 4; round++) {
+            boolean moved = false;
+            for (double jn : junctions)
+                if (Math.abs(s - jn) < JUNCTION_GAP_M - 1e-9) {
+                    s = Math.abs(jn - barrier) < Math.abs(s - barrier) ? jn + dir * JUNCTION_GAP_M : jn - dir * JUNCTION_GAP_M;
+                    moved = true;
+                }
+            if (!moved)
+                break;
+        }
+        return s;
+    }
+
+    static boolean junctionBetween(List<Double> junctions, double a, double b) {
+        for (double jn : junctions)
+            if (jn > Math.min(a, b) && jn < Math.max(a, b))
+                return true;
+        return false;
+    }
+
+    /** the largest distance [m] of the leg's points strictly between s1 and s2 from the straight line between them */
+    private static double cornerCut(Leg leg, double s1, double s2) {
+        GHPoint p1 = leg.at(s1), p2 = leg.at(s2);
+        double mLat = 111_320, mLon = 111_320 * Math.cos(Math.toRadians(p1.lat)); // local plane, metres
+        double bx = (p2.lon - p1.lon) * mLon, by = (p2.lat - p1.lat) * mLat, bb = bx * bx + by * by, worst = 0;
+        for (double[] p : leg.pts) {
+            if (p[2] <= s1 || p[2] >= s2)
+                continue;
+            double px = (p[1] - p1.lon) * mLon, py = (p[0] - p1.lat) * mLat;
+            double t = bb <= 0 ? 0 : Math.max(0, Math.min(1, (px * bx + py * by) / bb));
+            worst = Math.max(worst, Math.hypot(px - t * bx, py - t * by));
+        }
+        return worst;
+    }
+
+    /** index of the leg's edge that holds position s */
+    private static int edgeAt(Leg leg, double s) {
+        for (int i = 0; i < leg.edgeEnd.size(); i++)
+            if (leg.edgeEnd.get(i) >= s)
+                return i;
+        return leg.edgeEnd.size() - 1;
+    }
+
+    /** the edges' ids as the edge_id path detail gives them (a virtual edge as its original), repeats collapsed */
+    private static IntArrayList edgeIds(List<EdgeIteratorState> edges) {
+        IntArrayList out = new IntArrayList(edges.size());
+        for (EdgeIteratorState e : edges) {
+            int id = e instanceof VirtualEdgeIteratorState
+                    ? GHUtility.getEdgeFromEdgeKey(((VirtualEdgeIteratorState) e).getOriginalEdgeKey()) : e.getEdge();
+            if (out.isEmpty() || out.get(out.size() - 1) != id)
+                out.add(id);
+        }
+        return out;
+    }
+
+    /**
+     * The app's re-create of one piece: plain /route + flag from a to b, built as /personal_route's pin step builds
+     * the app's request (RecreateVias.plainRequest: nothing personal or generating). Its edges, or null when it fails
+     * or carries a crossing of its own.
+     */
+    private static IntArrayList piece(BarrierRouter plain, GHRequest request, GHPoint a, GHPoint b, Double heading) {
+        GHRequest two = new GHRequest(a, b).setProfile(request.getProfile());
+        two.setLocale(request.getLocale());
+        two.setCustomModel(request.getCustomModel());
+        two.setSnapPreventions(request.getSnapPreventions());
+        two.getHints().putAll(request.getHints());
+        if (heading != null && !Double.isNaN(heading))
+            two.setHeadings(Arrays.asList(heading, Double.NaN));
+        GHRequest r = RecreateVias.plainRequest(two);
+        if (r == null)
+            return null;
+        r.getHints().remove(PASS_HINT);
+        r.getHints().putObject(HINT, VERSION);
+        r.getHints().putObject(PIECE_HINT, true);
+        GHResponse rsp = plain.route(r);
+        if (rsp.hasErrors())
+            return null;
+        Object hint = rsp.getHints().getObject(HINT, null);
+        if (hint instanceof Map) {
+            Object paths = ((Map<?, ?>) hint).get("paths");
+            if (paths instanceof List && !((List<?>) paths).isEmpty()) {
+                Object cs = ((Map<?, ?>) ((List<?>) paths).get(0)).get("crossings");
+                if (cs instanceof List && !((List<?>) cs).isEmpty())
+                    return null;
+            }
+        }
+        return RecreateVias.edgeIds(rsp.getBest());
+    }
+
+    /**
+     * W36: whether the leg's start point, not its end, is the one behind the refused barrier. Read from the import's
+     * island marking with barriers closed: the start's snapped edge is in an island and the end's is not. When both or
+     * neither are marked it can't be told, and the end is named (as before).
+     */
+    static boolean startIsBehind(List<Snap> snaps, int leg, BooleanEncodedValue island) {
+        if (island == null || leg + 1 >= snaps.size())
+            return false;
+        return snaps.get(leg).getClosestEdge().get(island) && !snaps.get(leg + 1).getClosestEdge().get(island);
+    }
+
+    private Map<String, Object> refusalOf(Map<String, Object> crossing, int leg, boolean startIsBehind) {
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> barriers = (List<Map<String, Object>>) crossing.get("barriers");
         Map<String, Object> barrier = barriers.get(0);
@@ -572,17 +792,20 @@ public class BarrierRouter extends Router {
                 barrier = b;
                 break;
             }
+        // W36: the point behind the barrier (the leg's end unless its start is the one in the island), and the nearest
+        // approach on the reachable side of the crossing (W1 when the end is behind, W2 when the start is)
+        int pointIndex = startIsBehind ? leg : leg + 1;
         Map<String, Object> r = new LinkedHashMap<>();
-        r.put("message", "Point " + (leg + 1) + " can only be reached through a closed barrier ("
+        r.put("message", "Point " + pointIndex + " can only be reached through a closed barrier ("
                 + barrier.get("reason_code") + ") at " + barrier.get("lat") + "," + barrier.get("lon"));
         r.put("details", "BarrierRefused"); // replaces the class name in GraphHopper's error hint
-        r.put("point_index", leg + 1);
+        r.put("point_index", pointIndex);
         r.put("leg_index", leg);
         r.put("mode", crossing.get("mode"));
         r.put("class", "refuse");
         r.put("reason_code", barrier.get("reason_code"));
         r.put("barrier", barrier);
-        r.put("nearest_approach", crossing.get("w1"));
+        r.put("nearest_approach", crossing.get(startIsBehind ? "w2" : "w1"));
         // the refused crossing in the ask-crossing shape (owner 2026-11-02: "Draw a direct line" = the same ~25 m
         // W1 / direct / W2 as an ask crossing); placed along the path through it (the ask_refuse search), §1.5 rules
         Map<String, Object> c = new LinkedHashMap<>();

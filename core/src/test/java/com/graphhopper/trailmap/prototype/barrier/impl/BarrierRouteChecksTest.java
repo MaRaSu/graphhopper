@@ -388,6 +388,57 @@ public class BarrierRouteChecksTest {
                             double len = ((Number) cr.get("length_m")).doubleValue();
                             if (bars.size() == 1 && len < 24.9 && !Boolean.TRUE.equals(cr.get("w1_is_route_point")) && !Boolean.TRUE.equals(cr.get("w2_is_route_point"))) w12[0]++;
                             if (bars.size() == 1 && len > 25.5) w12[3]++;
+                            // W37: W1 and W2 share 25 m along the barrier's own roads; shorter only where both roads
+                            // end at a junction (no route point W, one barrier, the barrier of this case)
+                            if (crossings.size() == 1 && bars.size() == 1 && near(bars.get(0), gate)
+                                    && !Boolean.TRUE.equals(cr.get("w1_is_route_point")) && !Boolean.TRUE.equals(cr.get("w2_is_route_point"))) {
+                                double expected = Math.min(CROSSING_M,
+                                        ownRoadRoom(junctionDist(inside, e)) + ownRoadRoom(junctionDist(outside, e)));
+                                if (len < 20) outcome.merge("W1W2_UNDER_20M", 1, Integer::sum);
+                                // W37 step 2: a W past its junction (an even pair) only on a nearly straight stretch
+                                @SuppressWarnings("unchecked") List<Number> q1 = (List<Number>) cr.get("w1");
+                                @SuppressWarnings("unchecked") List<Number> q2 = (List<Number>) cr.get("w2");
+                                double j1 = junctionDist(inside, e), j2 = junctionDist(outside, e);
+                                boolean past = (j1 >= 0 && DIST_EARTH.calcDist(q1.get(1).doubleValue(), q1.get(0).doubleValue(), gate.lat, gate.lon) > j1 + 0.5)
+                                        || (j2 >= 0 && DIST_EARTH.calcDist(q2.get(1).doubleValue(), q2.get(0).doubleValue(), gate.lat, gate.lon) > j2 + 0.5);
+                                if (past) {
+                                    outcome.merge("W_PAST_JUNCTION (even pair)", 1, Integer::sum);
+                                    PointList rp = rsp.getBest().getPoints();
+                                    GHPoint g1 = new GHPoint(q1.get(1).doubleValue(), q1.get(0).doubleValue());
+                                    GHPoint g2 = new GHPoint(q2.get(1).doubleValue(), q2.get(0).doubleValue());
+                                    // the response's own indexes: last point at or before W1, at or before W2
+                                    int from = ((Number) cr.get("w1_index")).intValue() + 1, to = ((Number) cr.get("w2_index")).intValue();
+                                    double cut = from > to ? 0 : cornerCut(rp, from, to, g1, g2);
+                                    if (cut > EVEN_MAX_CORNER_M + 0.5) {
+                                        outcome.merge("W_PAST_JUNCTION_CORNER_CUT", 1, Integer::sum);
+                                        PAST_JUNCTION_CUT.incrementAndGet();
+                                        if (problems.size() < 200)
+                                            problems.addObject().put("case", "even pair past a junction cuts the corner")
+                                                    .put("cut_m", cut).put("a", a.toString()).put("b", b.toString());
+                                    }
+                                }
+                                // (an even pair past a junction is not an own-road placement; it may also beat a
+                                // route point that limits step 1, which this expectation does not model)
+                                if (!past && len < expected - 0.6) {
+                                    outcome.merge("W1W2_SHORT_WITH_ROOM", 1, Integer::sum);
+                                    SHORT_WITH_ROOM.incrementAndGet();
+                                    if (problems.size() < 200)
+                                        problems.addObject().put("case", "W1-W2 shorter than its own roads allow")
+                                                .put("length_m", len).put("expected_m", expected).put("a", a.toString()).put("b", b.toString());
+                                }
+                            }
+                            // W35: a W closer than 1 m to a barrier (allowed only where a junction or the leg end is closer)
+                            for (String wk : new String[]{"w1", "w2"}) {
+                                if (Boolean.TRUE.equals(cr.get(wk + "_is_route_point"))) continue;
+                                @SuppressWarnings("unchecked") List<Number> wp = (List<Number>) cr.get(wk);
+                                for (Map<String, Object> bar : bars)
+                                    if (DIST_EARTH.calcDist(wp.get(1).doubleValue(), wp.get(0).doubleValue(),
+                                            ((Number) bar.get("lat")).doubleValue(), ((Number) bar.get("lon")).doubleValue()) < 0.95) {
+                                        outcome.merge("W_UNDER_1M_FROM_BARRIER", 1, Integer::sum);
+                                        if (problems.size() < 40)
+                                            problems.addObject().put("case", "W under 1 m from its barrier").put("w", wp.toString()).put("gate", gate.toString());
+                                    }
+                            }
                         }
                         key = c + (crossings.size() == 1 && atNode ? " -> one crossing at this node" : " -> crossings " + crossings.size() + (atNode ? " incl. this node" : " elsewhere"));
                         if (crossings.size() == 1 && atNode && c == BarrierClass.ASK)
@@ -408,6 +459,7 @@ public class BarrierRouteChecksTest {
                     samples.addPOJO(barriersHint(rsp));
             }
             pr.putPOJO("changed_outcomes", outcome);
+            REPLAY_MISSES.addAndGet(replay[2]);
             pr.putPOJO("replay [replays, identical, misses, aligned_identical, aligned_differs_same_side, aligned_WRONG_SIDE, aligned_A_W1_differs, aligned_W2_B_differs, client_contract_identical]", replay);
             pr.putPOJO("w1w2 [junction_limited, at_route_point, multi_barrier, longer_than_25.5]", w12);
             pr.putPOJO("ms_flag [p50, p90, max]", pct(msFlag));
@@ -531,6 +583,90 @@ public class BarrierRouteChecksTest {
         // every refusal carries the refused crossing in the ask-crossing shape
         org.junit.jupiter.api.Assertions.assertFalse(report.toString().contains("REFUSE_CROSSING_BAD"),
                 "a refusal without a well-formed crossing; see route-checks.json");
+        System.out.println("CHECK replayed pieces with their own crossing: " + PIECES_WITH_OWN_CROSSING.get());
+        org.junit.jupiter.api.Assertions.assertEquals(0, PIECES_WITH_OWN_CROSSING.get(),
+                "a replayed piece crosses a barrier itself; see route-checks.json problems");
+        // W37 critical validation: the re-create stays exact, and no crossing is shorter than its own roads allow
+        System.out.println("CHECK replay misses: " + REPLAY_MISSES.get() + ", W1-W2 short with room: " + SHORT_WITH_ROOM.get());
+        org.junit.jupiter.api.Assertions.assertEquals(0, REPLAY_MISSES.get(),
+                "a re-create replay (A→W1, W2→B, headings none) differs from the response; see route-checks.json problems");
+        org.junit.jupiter.api.Assertions.assertEquals(0, SHORT_WITH_ROOM.get(),
+                "a crossing is shorter than its own roads allow (W37); see route-checks.json problems");
+        System.out.println("CHECK even pairs past a junction that cut the corner: " + PAST_JUNCTION_CUT.get());
+        org.junit.jupiter.api.Assertions.assertEquals(0, PAST_JUNCTION_CUT.get(),
+                "an even pair past a junction cuts the corner by more than EVEN_MAX_CORNER_M (W37); see route-checks.json problems");
+    }
+
+    static final java.util.concurrent.atomic.AtomicInteger PAST_JUNCTION_CUT = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** largest distance [m] of pts[i1..i2] from the straight line p1–p2 (local plane) */
+    static double cornerCut(PointList pts, int i1, int i2, GHPoint p1, GHPoint p2) {
+        double mLat = 111_320, mLon = 111_320 * Math.cos(Math.toRadians(p1.lat));
+        double bx = (p2.lon - p1.lon) * mLon, by = (p2.lat - p1.lat) * mLat, bb = bx * bx + by * by, worst = 0;
+        for (int i = Math.max(0, Math.min(i1, i2)); i <= Math.min(pts.size() - 1, Math.max(i1, i2)); i++) {
+            double px = (pts.getLon(i) - p1.lon) * mLon, py = (pts.getLat(i) - p1.lat) * mLat;
+            double t = bb <= 0 ? 0 : Math.max(0, Math.min(1, (px * bx + py * by) / bb));
+            worst = Math.max(worst, Math.hypot(px - t * bx, py - t * by));
+        }
+        return worst;
+    }
+
+    static final java.util.concurrent.atomic.AtomicInteger REPLAY_MISSES = new java.util.concurrent.atomic.AtomicInteger();
+    static final java.util.concurrent.atomic.AtomicInteger SHORT_WITH_ROOM = new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * From barrier node n, leaving the barrier edge, along nodes of degree 2: the distance to the first node of degree
+     * 3 or more (the junction BarrierRouter stops at), or -1 when there is none within 30 m or the road ends.
+     */
+    static double junctionDist(int n, int barrierEdge) {
+        BaseGraph g = hopper.getBaseGraph();
+        EdgeExplorer ex = g.createEdgeExplorer();
+        double s = 0;
+        int prevEdge = barrierEdge, node = n;
+        for (int guard = 0; guard < 200 && s < 30; guard++) {
+            int degree = 0, nextEdge = -1, next = -1;
+            double dist = 0;
+            EdgeIterator it = ex.setBaseNode(node);
+            while (it.next()) {
+                degree++;
+                if (it.getEdge() != prevEdge && nextEdge < 0) {
+                    nextEdge = it.getEdge();
+                    next = it.getAdjNode();
+                    dist = it.getDistance();
+                }
+            }
+            if (degree >= 3) return s;
+            if (nextEdge < 0) return -1;
+            s += dist;
+            node = next;
+            prevEdge = nextEdge;
+        }
+        return -1;
+    }
+
+    /** how far a W may sit from its barrier on that side's own road (BarrierRouter.place + W35 floor), 25 m if no junction */
+    static double ownRoadRoom(double junction) {
+        if (junction < 0) return CROSSING_M;
+        if (junction < JUNCTION_GAP_M) return junction / 2;
+        return Math.max(junction - JUNCTION_GAP_M, Math.min(MIN_W_M, junction / 2));
+    }
+
+    /** BarrierRouter's placement constants (package-private there): CROSSING_M, JUNCTION_GAP_M, MIN_W_M */
+    static final double CROSSING_M = 25, JUNCTION_GAP_M = 2, MIN_W_M = 1, EVEN_MAX_CORNER_M = 3;
+
+    static {
+        // keep in step with BarrierRouter (read reflectively, so a change there fails here instead of drifting)
+        try {
+            for (String f : new String[]{"CROSSING_M", "JUNCTION_GAP_M", "MIN_W_M", "EVEN_MAX_CORNER_M"}) {
+                java.lang.reflect.Field fld = BarrierRouter.class.getDeclaredField(f);
+                fld.setAccessible(true);
+                double v = fld.getDouble(null);
+                double mine = BarrierRouteChecksTest.class.getDeclaredField(f).getDouble(null);
+                if (v != mine) throw new IllegalStateException(f + " is " + v + " in BarrierRouter, " + mine + " here");
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** -Dbc.debug=lat,lon;lat,lon : one case, printed */
@@ -570,15 +706,23 @@ public class BarrierRouteChecksTest {
         Map<String, Object> cr = (Map<String, Object>) det.get("crossing");
         if (cr == null) return "missing";
         if (!"refuse".equals(cr.get("class"))) return "class " + cr.get("class");
-        if (cr.get("w1") == null || !cr.get("w1").equals(det.get("nearest_approach"))) return "w1 != nearest_approach";
+        // W36: nearest_approach is the crossing's W on the reachable side: W1 when the leg's end is behind (point_index
+        // = leg_index + 1), W2 when its start is (point_index = leg_index)
+        boolean startBehind = det.get("point_index").equals(det.get("leg_index"));
+        Object reachable = cr.get(startBehind ? "w2" : "w1");
+        if (reachable == null || !reachable.equals(det.get("nearest_approach")))
+            return "nearest_approach != " + (startBehind ? "w2" : "w1");
         if (cr.get("w2") == null || cr.get("w2").equals(cr.get("w1"))) return "no distinct w2";
         List<Map<String, Object>> bars = (List<Map<String, Object>>) cr.get("barriers");
         if (bars == null || !bars.contains(bar)) return "refused barrier not listed";
         double len = ((Number) cr.get("length_m")).doubleValue();
         boolean routePoint = Boolean.TRUE.equals(cr.get("w1_is_route_point")) || Boolean.TRUE.equals(cr.get("w2_is_route_point"));
-        if (bars.size() == 1 && len > 25.5 && !routePoint) return "length " + len;
+        // W37 step 2: an even W that would sit within 2 m of a junction goes 2 m past it, so up to 25 + 2 × 2 m
+        if (bars.size() == 1 && len > CROSSING_M + 2 * JUNCTION_GAP_M + 0.5 && !routePoint) return "length " + len;
         return null;
     }
+
+    static final java.util.concurrent.atomic.AtomicInteger PIECES_WITH_OWN_CROSSING = new java.util.concurrent.atomic.AtomicInteger();
 
     static boolean near(Map<String, Object> bar, GHPoint gate) {
         return DIST_EARTH.calcDist(((Number) bar.get("lat")).doubleValue(), ((Number) bar.get("lon")).doubleValue(), gate.lat, gate.lon) < 0.5;
@@ -675,6 +819,14 @@ public class BarrierRouteChecksTest {
             }
             List<Integer> s1 = r1 == null ? Collections.emptyList() : edgeIds(r1.getBest());
             List<Integer> s2 = r2 == null ? Collections.emptyList() : edgeIds(r2.getBest());
+            // W35: a piece the app re-routes must not cross a barrier itself (a W too close to the barrier snaps across)
+            if (variant == 0)
+                for (GHResponse piece : new GHResponse[]{r1, r2})
+                    if (piece != null && !list(barriersHint(piece), 0, "crossings").isEmpty()) {
+                        PIECES_WITH_OWN_CROSSING.incrementAndGet();
+                        if (problems.size() < 40)
+                            problems.addObject().put("case", "replayed piece has its own crossing").put("a", a.toString()).put("b", b.toString());
+                    }
             if (variant == 1) {
                 // the client contract: heading at A as generated, none on the segment after the crossing
                 GHResponse r2c = Boolean.TRUE.equals(crossing.get("w2_is_route_point")) ? null : hopper.route(req(profile, p2, b, true, null));

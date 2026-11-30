@@ -13,6 +13,7 @@ import com.graphhopper.trailmap.TrailmapGraphHopper;
 import com.graphhopper.trailmap.analysis.gravel.graph.AnalysisGraph;
 import com.graphhopper.trailmap.analysis.gravel.prune.BiconnectedDecomposition;
 import com.graphhopper.trailmap.analysis.gravel.prune.GravelNetworkFilter;
+import com.graphhopper.trailmap.analysis.gravel.prune.NetworkFilters;
 import com.graphhopper.trailmap.analysis.gravel.role.EdgeRole;
 import com.graphhopper.trailmap.analysis.gravel.role.EdgeRoleClassifier;
 import com.graphhopper.trailmap.shared.GravelScale;
@@ -38,8 +39,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class GravelWayDiagnosticTest {
 
     private static final String DATA = "/Users/suomimar/Dropbox/dev/map-server/routing_v2/data";
-    private static final String PBF = DATA + "/finland_2.osm.pbf";
-    private static final String GRAPH = DATA + "/finland-analysis-gh";
+    private static final String PBF = DATA + "/finland_3.osm.pbf";
+    private static final String GRAPH = DATA + "/finland3-analysis-gh";
     private static final double THRESHOLD = 2000;
 
     private static final Map<String, long[]> WAYS = new LinkedHashMap<>();
@@ -56,17 +57,16 @@ class GravelWayDiagnosticTest {
 
     @Test
     void diagnose() {
-        assumeTrue(new File(PBF).exists(), "finland_2.osm.pbf not present — skipping");
+        DiagConfig diag = DiagConfig.fromSystemProperties(PBF, GRAPH);
+        System.out.println(diag.effectiveSettings());
+        assumeTrue(diag.pbfExists(), diag.pbf + " not present — skipping");
 
-        cfg = new GravelAnalysisConfig();
-        cfg.gravelSizeThresholdM = THRESHOLD;
-        cfg.enableConnectors = true;        // Step 3 on, to inspect connector candidacy/admission
-        cfg.validate();
+        cfg = diag.cfg;
         trackWays = new java.util.HashSet<>();
         for (long[] ids : WAYS.values()) for (long id : ids) trackWays.add(id);
 
-        TrailmapGraphHopper hopper =
-                GravelSegmentTool.buildAndImport(PBF, GRAPH);
+        TrailmapGraphHopper hopper = GravelSegmentTool.buildAndImport(diag.pbf, diag.graph,
+                cfg.emitNearMiss ? cfg.urbanDensityThreads : 0, cfg.urbanDensityResidentialSensitivity);
         try {
             graph = hopper.getBaseGraph();
             em = hopper.getEncodingManager();
@@ -143,7 +143,7 @@ class GravelWayDiagnosticTest {
             // --- Grid connectivity per way: how many distinct road-grid junctions does the way's
             //     gravel component touch? (case A needs >= 2.) ---
             GravelNetworkFilter.Verdict vd =
-                    new GravelNetworkFilter(ag0, THRESHOLD, cfg.gridMinComponentCoreLenM).analyze();
+                    NetworkFilters.create(cfg, ag0, cfg.gravelSizeThresholdM).analyze();
             boolean[] gridVtx = new boolean[ag0.nodeCount()];
             for (int e = 0; e < ag0.edgeCount(); e++)
                 if (vd.gridEdge[e]) { gridVtx[ag0.nodeA(e)] = true; gridVtx[ag0.nodeB(e)] = true; }
@@ -208,6 +208,9 @@ class GravelWayDiagnosticTest {
             // Global grid size under each floor (is the floor killing a real local grid?).
             for (double fl : new double[]{0, 300, 3000}) {
                 AnalysisGraph agf = GravelSegmentTool.buildAnalysisGraph(graph, em, cfg, new GravelSegmentTool.Stats());
+                // Deliberately the LEGACY filter: this experiment sweeps the legacy component floor
+                // (gridMinComponentCoreLenM) to show its effect. The V2 block floor is a different
+                // measurement and has its own report (gravel-viz/floor_report.sh).
                 GravelNetworkFilter.Verdict vf = new GravelNetworkFilter(agf, THRESHOLD, fl).analyze();
                 int ge = 0; for (int e = 0; e < agf.edgeCount(); e++) if (vf.gridEdge[e]) ge++;
                 System.out.printf("  grid edges globally @ floor=%.0f : %d%n", fl, ge);
@@ -589,7 +592,9 @@ class GravelWayDiagnosticTest {
             long wid = ag.osmWayId(e) & 0xFFFFFFFFL;
             if (trackWays.contains(wid) && ag.role(e) == EdgeRole.TARGET) tracked.put(e, wid);
         }
-        new GravelNetworkFilter(ag, threshold, cfg.gridMinComponentCoreLenM).filter();
+        com.graphhopper.trailmap.analysis.gravel.prune.NetworkFilter nf =
+                NetworkFilters.create(cfg, ag, threshold);
+        nf.filter(nf.analyze());
         Map<Long, int[]> stage = new LinkedHashMap<>();
         for (long id : trackWays) stage.put(id, new int[2]);
         for (Map.Entry<Integer, Long> en : tracked.entrySet()) {

@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class EdgeRoleClassifierTest {
 
     private final EdgeRoleClassifier classifier =
-            new EdgeRoleClassifier(new GravelAnalysisConfig(), null, null, null, null, null);
+            new EdgeRoleClassifier(new GravelAnalysisConfig(), null, null, null, null, null, null);
 
     /** Default surface is a qualifying gravel surface so gravel_scale assertions read cleanly. */
     private EdgeRole role(GravelScale g, RoadClass rc, MtbScale m) {

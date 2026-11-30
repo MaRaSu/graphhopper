@@ -372,6 +372,16 @@ public class BarrierPersonalRoutePinTest {
                         boolean crossing = crossings != null && crossings.size() > 0;
                         if (!ok) c.merge(rec.path("message").asText().contains("closed barrier") ? "refusal 400" : "other error", 1, Integer::sum);
                         if (crossing) c.merge("with a crossing", 1, Integer::sum);
+                        // W37 step 2: is the crossing's pair even (W1 and W2 equally far from the barrier, 2 m)?
+                        if (crossing && crossings.size() == 1 && crossings.get(0).path("barriers").size() == 1) {
+                            JsonNode x = crossings.get(0), bar = x.path("barriers").get(0);
+                            double bl = bar.get("lat").asDouble(), bo = bar.get("lon").asDouble();
+                            double d1 = DistanceCalcEarth.DIST_EARTH.calcDist(x.path("w1").get(1).asDouble(), x.path("w1").get(0).asDouble(), bl, bo);
+                            double d2 = DistanceCalcEarth.DIST_EARTH.calcDist(x.path("w2").get(1).asDouble(), x.path("w2").get(0).asDouble(), bl, bo);
+                            boolean even = Math.abs(d1 - d2) <= 2;
+                            c.merge("W37 even pair, " + mode + ": " + (even ? "even" : "uneven"), 1, Integer::sum);
+                            evenByCase.put(id, even);
+                        }
                         // (i)
                         if ("neutral".equals(mode) && "single".equals(algo[0]) && !Boolean.getBoolean("pin.onlyII")) {
                             GHRequest r = new GHRequest(new GHPoint((Double) pair[2], (Double) pair[3]), new GHPoint((Double) pair[4], (Double) pair[5]));
@@ -476,9 +486,24 @@ public class BarrierPersonalRoutePinTest {
                         }
                     }
             }
+        // W37 step 2: a personal mode keeps the even pair only where its path re-creates as plain /route; count the
+        // crossings that are even in neutral but fall back to the uneven pair in favor / avoid / explore
+        for (Map.Entry<String, Boolean> e : evenByCase.entrySet()) {
+            String[] k = e.getKey().split("\\|");
+            if (!"neutral".equals(k[2])) continue;
+            for (String mode : MODES) {
+                if ("neutral".equals(mode)) continue;
+                Boolean other = evenByCase.get(k[0] + "|" + k[1] + "|" + mode + "|" + k[3]);
+                if (other == null) continue;
+                c.merge("W37 vs neutral, " + mode + ": " + (e.getValue() ? (other ? "even, even" : "even, FALLS BACK to uneven")
+                        : (other ? "uneven, even" : "uneven, uneven")), 1, Integer::sum);
+            }
+        }
         System.out.println("FLAGCHECK " + c);
         for (String p : problems) System.out.println("FLAGCHECK problem " + p);
     }
+
+    final Map<String, Boolean> evenByCase = new TreeMap<>();
 
     @Test
     void pin() throws Exception {

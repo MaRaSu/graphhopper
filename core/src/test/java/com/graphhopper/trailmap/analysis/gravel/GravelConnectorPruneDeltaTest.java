@@ -9,7 +9,8 @@ import com.graphhopper.storage.NodeAccess;
 import com.graphhopper.trailmap.TrailmapGraphHopper;
 import com.graphhopper.trailmap.analysis.gravel.graph.AnalysisGraph;
 import com.graphhopper.trailmap.analysis.gravel.prune.ConnectorResolver;
-import com.graphhopper.trailmap.analysis.gravel.prune.GravelNetworkFilter;
+import com.graphhopper.trailmap.analysis.gravel.prune.NetworkFilter;
+import com.graphhopper.trailmap.analysis.gravel.prune.NetworkFilters;
 import com.graphhopper.trailmap.analysis.gravel.role.EdgeRole;
 import com.graphhopper.trailmap.shared.GravelScale;
 import com.graphhopper.trailmap.shared.PredictedSurface;
@@ -39,13 +40,18 @@ class GravelConnectorPruneDeltaTest {
 
     @Test
     void listPrunedConnectors() {
-        assumeTrue(new File(PBF).exists(), "tampere.osm.pbf not present — skipping");
-        GravelAnalysisConfig cfg = new GravelAnalysisConfig();
-        cfg.gravelSizeThresholdM = 2000;
+        // The network filter is selectable so this guard can be run under either algorithm:
+        //   mvn … -Dtest=GravelConnectorPruneDeltaTest -Dgravel.filter_algorithm=V2
+        // The prune is unaffected by the choice BY CONSTRUCTION (it looks at retained TARGET, not at
+        // how the filter decided), and running it both ways is what shows that.
+        DiagConfig diag = DiagConfig.fromSystemProperties(PBF, GRAPH);
+        assumeTrue(diag.pbfExists(), diag.pbf + " not present — skipping");
+        GravelAnalysisConfig cfg = diag.cfg;
         cfg.enableConnectors = true;
         cfg.validate();
+        System.out.println("[settings] filter algorithm = " + cfg.filterAlgorithm);
 
-        TrailmapGraphHopper hopper = GravelSegmentTool.buildAndImport(PBF, GRAPH);
+        TrailmapGraphHopper hopper = GravelSegmentTool.buildAndImport(diag.pbf, diag.graph);
         try {
             BaseGraph graph = hopper.getBaseGraph();
             EncodingManager em = hopper.getEncodingManager();
@@ -56,7 +62,7 @@ class GravelConnectorPruneDeltaTest {
 
             AnalysisGraph ag = GravelSegmentTool.buildAnalysisGraph(graph, em, cfg, new GravelSegmentTool.Stats());
             new ConnectorResolver(ag, cfg.connectorCostBudget).resolve();
-            GravelNetworkFilter f = new GravelNetworkFilter(ag, cfg.effectiveIslandThresholdM(), cfg.gridMinComponentCoreLenM);
+            NetworkFilter f = NetworkFilters.create(cfg, ag, cfg.effectiveIslandThresholdM());
             f.filter(f.analyze());
 
             // Snapshot connectors admitted (surviving the resolver) BEFORE the orphan prune.

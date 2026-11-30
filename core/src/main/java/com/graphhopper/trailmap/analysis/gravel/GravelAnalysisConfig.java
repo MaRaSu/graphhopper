@@ -9,6 +9,7 @@
 package com.graphhopper.trailmap.analysis.gravel;
 
 import com.graphhopper.routing.ev.RoadClass;
+import com.graphhopper.routing.ev.UrbanDensity;
 import com.graphhopper.trailmap.shared.GravelScale;
 import com.graphhopper.trailmap.shared.MtbScale;
 import com.graphhopper.trailmap.shared.PredictedSurface;
@@ -232,6 +233,59 @@ public class GravelAnalysisConfig {
      */
     public double gridMinComponentCoreLenM = 3000.0;
 
+    // --- Network filter selection and V2 levers (anchoring fix, spec §5) ---
+
+    /** Which network filter runs. See {@link com.graphhopper.trailmap.analysis.gravel.prune.NetworkFilters}. */
+    public enum FilterAlgorithm { LEGACY, V2 }
+
+    /**
+     * Which network filter to run: {@code LEGACY} (default — the shipped behaviour and the rollback)
+     * or {@code V2} (the block-floor anchoring fix). Set via {@code gravel.filter_algorithm}. The V2
+     * levers below are read only when this is {@code V2}; {@link #gridMinComponentCoreLenM} is read
+     * only when this is {@code LEGACY}.
+     */
+    public FilterAlgorithm filterAlgorithm = FilterAlgorithm.LEGACY;
+
+    /**
+     * <b>V2 only.</b> The grid floor: minimum ROAD length (metres) of one biconnected road block for
+     * that block to anchor gravel as grid. Policy (owner, 2026-09-09): "size, not pendant-ness" — a
+     * road structure anchors gravel only if it is itself a real network, wherever it sits. A town
+     * reachable by a single causeway is a real network; a village ring at the end of a dead-end road
+     * is not. Sits at town scale, and must exceed the 3000 m of {@link #gridMinComponentCoreLenM} —
+     * that lever measures something else (a whole component's cyclic core) and is not reused.
+     *
+     * <p>0 makes every cyclic block qualify, which reproduces the legacy grid exactly; that identity
+     * is the refactor guard of {@code GravelAlgoCompareTest}, not a production setting.</p>
+     */
+    public double gridMinBlockLenM = 10000.0;
+
+    /**
+     * <b>V2 only.</b> How much road ON LOOPS (metres; the sum of non-bridge road edges) a road
+     * connected-component must hold for its non-grid road vertices to serve as island exits — the
+     * far anchor of a gravel access stick (spec §4.4, Step 3). Measured on loops only so that the
+     * rule is tail-independent: dead-end road spurs of any length add nothing, so a 2 km ring plus a
+     * 1 km spur is still a fragment, and an acyclic 5 km dead-end road alone is a fragment too.
+     *
+     * <p>This is deliberately NOT "the component contains a grid edge": a ferry island or an isolated
+     * 6 km ring has no block above the town floor, yet it is a real place a rider reaches the island
+     * from, so an access stick to it is kept.</p>
+     */
+    public double accessMinComponentCyclicRoadM = 3000.0;
+
+    /**
+     * <b>V2 only.</b> Rule (a) (gravel_v2 rounds 4-5; owner 2026-11-26, b5 "looks right" 2026-11-30): on a unit
+     * (a component of TARGET + backbone road + admitted connectors) with no road block of at least
+     * {@link #gridMinBlockLenM}, the road edges on a shortest path at the road component's diameter are grid when
+     * that diameter is at least this many metres.
+     */
+    public double v2TrunkM = 15000.0;
+
+    /**
+     * <b>V2 only.</b> Rule 4, out-and-back (owner 2026-11-26): a destination that is a leaf of the grid's bridge
+     * tree stops being one when its pendant is longer than this many times its longest closed gravel trail.
+     */
+    public double v2OutAndBackRatio = 2.5;
+
     // --- Phase E: grouping levers ---
 
     /** Require equal {@code ref} (not just {@code name}) to merge two edges into one logical road. */
@@ -239,6 +293,103 @@ public class GravelAnalysisConfig {
 
     /** Emit unnamed gravel runs under a synthetic "(unnamed)" bucket (else drop them from logical roads). */
     public boolean emitUnnamed = true;
+
+    // --- Near-miss ("gravel segment candidate") pass (BikeComplete) ---
+
+    /**
+     * Master switch (default OFF) for the additive <b>near-miss</b> pass. When ON, after the baseline
+     * extraction the tool runs a second, independent analysis over the same imported graph that
+     * promotes <b>near-miss candidates</b> to TARGET, runs the same {@link
+     * com.graphhopper.trailmap.analysis.gravel.prune.GravelNetworkFilter} (so dead-ends are still
+     * dismissed and only well-connected candidates survive), and emits a parallel set of
+     * {@code near_miss_*} artifacts. The baseline output is untouched (byte-identical).
+     *
+     * <p>A near-miss candidate is a way that <i>would</i> qualify as TARGET except its surface tag is
+     * missing — i.e. it passes the gravel_scale + mtb clauses but its {@code predicted_surface} is the
+     * ambiguous {@link #candidateMissingSurfaces} bucket (default {@code ASPHALT_OR_UNPAVED}, produced
+     * for a road-network way with no surface/tracktype/smoothness/mtb tags) — and that sits in a
+     * {@link #candidateUrbanDensities} area (default {@code RURAL}) so urban asphalt streets that merely
+     * lack the surface tag are not flagged. These are the ways BikeComplete asks OSM mappers to survey.</p>
+     */
+    public boolean emitNearMiss = false;
+
+    /**
+     * Threads for the {@code urban_density} calculation, which the near-miss pass needs to distinguish
+     * rural candidates (likely real gravel) from urban asphalt streets that merely lack a surface tag.
+     * Enabled (the encoded value is added and computed at import) only when {@link #emitNearMiss} is on
+     * and this is &gt; 0. Pure standard-GraphHopper machinery; no core changes.
+     */
+    public int urbanDensityThreads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+
+    /**
+     * Residential-area sensitivity for the {@code urban_density} calculation. GraphHopper's default is
+     * 6000; an edge is RESIDENTIAL when {@code roadDensity * sensitivity ≥ 1}, so <b>LOWER = stricter</b>
+     * residential detection = more area classified RURAL. Tightened below the GH default so small rural
+     * hamlets (a handful of streets) stay RURAL and qualify, while genuine suburbs remain RESIDENTIAL and
+     * are excluded — keeping the candidate set rural-dominated rather than full of suburban asphalt.
+     * Applied only when {@code urban_density} is (re)computed at import; changing it requires a fresh
+     * graph (a cache built with another value is reused as-is). Exposed via {@code
+     * gravel.urban_density_residential_sensitivity}.
+     */
+    public double urbanDensityResidentialSensitivity = 3000;
+
+    /**
+     * MTK sidecar for the import ({@code gravel.mtk_file}), the same file production routing reads.
+     * Empty (default) = today's import, no MTK. Set: the import adds the production MTK unit
+     * ({@code mtk_way_attrs|file=…}, unchanged) so the baseline gravel output classifies from the same
+     * MTK-applied gravel_scale / mtb_scale / predicted_surface as routing; it also adds OSM-only copies of
+     * those three values ({@link GravelImportRegistry}), which the near-miss passes classify from, so
+     * their selection stays OSM-only (owner, 2026-11-20, A64: near-miss "should not use MTK", OSM
+     * improvement is the goal) and each near-miss way only carries an {@code mtk} attribute. A missing or
+     * unreadable file gives no MTK values (the unit's own rule) and never fails the run.
+     */
+    public String mtkFile = "";
+
+    /**
+     * The {@code predicted_surface} values that mark a way as "surface tag missing/ambiguous" for
+     * candidacy. Default {@code {ASPHALT_OR_UNPAVED}} — the single bucket {@code PredictedSurfaceParser}
+     * emits for a road-network way (secondary/tertiary/unclassified/residential/service/cycleway/footway)
+     * with no surface/tracktype/smoothness/mtb tags. {@code ASPHALT} (a committed-paved prediction) is
+     * deliberately excluded: there is no missing tag to fix there.
+     */
+    public Set<PredictedSurface> candidateMissingSurfaces =
+            EnumSet.of(PredictedSurface.ASPHALT_OR_UNPAVED);
+
+    /**
+     * The {@code urban_density} values a near-miss candidate may sit in. Default {@code {RURAL,
+     * RESIDENTIAL}} — only the dense urban core ({@code CITY}) is excluded, where an untagged residential
+     * street really is asphalt. {@code RURAL} is the strongest gravel signal; {@code RESIDENTIAL} covers
+     * village/hamlet streets (GraphHopper flags a small cluster of houses as residential, not city) which
+     * in Finland are very often gravel — but mid-size-town residential adds some asphalt noise, so the
+     * two are emitted with the {@code urban_density} attribute for subtler styling.
+     *
+     * <p><b>Currently {@code {RURAL}}.</b> Admitting all RESIDENTIAL floods the set with suburban
+     * asphalt, so instead {@link #urbanDensityResidentialSensitivity} is tightened so small rural
+     * hamlets classify as RURAL and qualify here, while denser suburbs stay RESIDENTIAL and are excluded.
+     * Re-add {@code RESIDENTIAL} (with the {@code urban_density} attribute driving subtler styling) if a
+     * faint residential tier is wanted back.</p>
+     */
+    public Set<UrbanDensity> candidateUrbanDensities = EnumSet.of(UrbanDensity.RURAL);
+
+    /**
+     * {@code gravel_scale} bands that make a {@code highway=track} a near-miss <b>track candidate</b>
+     * (an untagged/rough track that is probably gravel). Default {@code {THREE}} — the band {@code
+     * GravelScaleParser} gives an untagged track (rule 10: track + no surface → THREE). Such tracks are
+     * promoted to TARGET in the near-miss pass; the network filter then separates the through-connected
+     * or looped ones ("could be TARGET") from dead-end spurs (dropped). <b>Not urban-gated</b> — a track
+     * is rarely urban asphalt. {@code gravel_scale=FOUR} tracks are already IGNORED (hike-a-bike) so they
+     * never reach here. Empty disables the track band.
+     */
+    public Set<GravelScale> candidateTrackGravelScales = EnumSet.of(GravelScale.THREE);
+
+    /**
+     * Multiplier on {@link #connectorCostBudget} for the connector-relaxation near-miss pass. That pass
+     * re-runs the baseline connector resolution at {@code budget × this} and reports the delta vs the
+     * baseline: real gravel rescued only by the bigger budget (<b>stranded gravel</b>) and the
+     * longer/rougher connectors that did the rescuing (<b>connector candidates</b> the mapper should
+     * improve). Default {@code 2.0}. Runs only when {@link #emitNearMiss} and {@link #enableConnectors}.
+     */
+    public double connectorNearMissBudgetMultiplier = 2.0;
 
     /**
      * Resolve the effective island threshold (Phase D), falling back to the shared gravel threshold.
@@ -260,6 +411,15 @@ public class GravelAnalysisConfig {
             throw new IllegalStateException("islandSizeThresholdM, if set, must be positive.");
         if (gridMinComponentCoreLenM < 0)
             throw new IllegalStateException("gridMinComponentCoreLenM must be >= 0 (0 disables it).");
+        // The two V2 levers are always validated, whichever algorithm is selected: an unusable value
+        // must fail at startup, not on the day someone flips filter_algorithm=V2. There is no "disable
+        // the grid" or "disable access" setting — use LEGACY, floor 0, or the Step 3 toggle instead.
+        requireFiniteNonNegative("gridMinBlockLenM", gridMinBlockLenM);
+        requireFiniteNonNegative("accessMinComponentCyclicRoadM", accessMinComponentCyclicRoadM);
+        requireFiniteNonNegative("v2TrunkM", v2TrunkM);
+        requireFiniteNonNegative("v2OutAndBackRatio", v2OutAndBackRatio);
+        if (filterAlgorithm == null)
+            throw new IllegalStateException("filterAlgorithm must be LEGACY or V2, not null.");
         if (targetGravelScales.isEmpty())
             throw new IllegalStateException("targetGravelScales must not be empty.");
         if (enableConnectors) {
@@ -283,6 +443,16 @@ public class GravelAnalysisConfig {
                     requirePositiveFinite("connectorMtbWeightOverrides[" + g.getKey() + "][" + w.getKey() + "]",
                             w.getValue());
         }
+    }
+
+    private static void requireFiniteNonNegative(String name, double v) {
+        if (Double.isNaN(v))
+            throw new IllegalStateException(name + " must be a finite number >= 0, got NaN.");
+        if (Double.isInfinite(v))
+            throw new IllegalStateException(name + " must be finite (there is no 'disable' value; use "
+                    + "filterAlgorithm=LEGACY, a floor of 0, or the step toggle), got " + v);
+        if (v < 0)
+            throw new IllegalStateException(name + " must be >= 0, got " + v);
     }
 
     private static void requirePositiveFinite(String name, Double v) {

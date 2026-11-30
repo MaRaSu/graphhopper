@@ -28,8 +28,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * work, and bad requests are refused. Also prints the endpoint timing (took and the variations' own share).
  *
  * <p>Runs only with the data given as system properties (skipped when unset): {@code -Dbon.root=ABS/routing_v2
- * [-Dbon.graph=ABS/graphClone] [-Dbon.prod_config=ABS/trailmap_prod_config.yml]}; the user's cells come from the
- * config's {@code personal_routing.cells_dir}.
+ * [-Dbon.graph=ABS/graphClone] [-Dbon.prod_config=ABS/trailmap_prod_config.yml] [-Dbon.cells=ABS/cells]}; the user's
+ * cells come from {@code bon.cells}, default {@code <bon.root>/../../user-dw/data/cells} (the dev config leaves
+ * {@code personal_routing.cells_dir} unset so gh-test never serves cells).
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class TrailmapBitOfNewResourceTest {
@@ -55,6 +56,7 @@ public class TrailmapBitOfNewResourceTest {
         config.putObject("graph.location", GRAPH);
         config.putObject("graph.elevation.cache_dir", ROOT + "/data/loop/elevation");
         config.putObject("datareader.file", "");
+        config.putObject("personal_routing.cells_dir", System.getProperty("bon.cells", ROOT + "/../../user-dw/data/cells"));
         hopper = new GraphHopper();
         hopper.init(config);
         hopper.setAllowWrites(false);

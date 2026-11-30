@@ -10,6 +10,7 @@ import com.graphhopper.jackson.GraphHopperModule;
 import com.graphhopper.storage.BaseGraph;
 import com.graphhopper.trailmap.TrailmapGraphHopper;
 import com.graphhopper.trailmap.shared.TrailmapImportRegistry;
+import com.graphhopper.trailmap.testdata.TestDatasets;
 import com.graphhopper.util.TranslationMap;
 import org.junit.jupiter.api.*;
 
@@ -38,8 +39,8 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 public class InstructionPlacementValidationTest {
 
-    private static final String GRAPH_LOCATION = "../../data/graph-cache";
-    private static final String OSM_FILE = "../../data/finland_3.osm.pbf";
+    /** Finland fixture (docs/testing/DATASETS.md), resolved by TestDatasets. */
+    private static final String DATASET = "fi-2026-09-27";
     private static final String CONFIG_FILE = "../trailmap-config.yml";
     private static final String CORPUS_DIR = "src/test/resources/com/graphhopper/trailmap/tbt/placement/good";
 
@@ -49,9 +50,7 @@ public class InstructionPlacementValidationTest {
 
     @BeforeAll
     static void setup() throws Exception {
-        File graphDir = new File(GRAPH_LOCATION);
-        Assumptions.assumeTrue(graphDir.exists() && graphDir.isDirectory(),
-                "Graph cache not found at " + graphDir.getAbsolutePath() + " — skipping");
+        String graphLocation = TestDatasets.graph(DATASET).location;
 
         ObjectMapper yamlMapper = new ObjectMapper(new YAMLFactory());
         yamlMapper.setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
@@ -62,14 +61,14 @@ public class InstructionPlacementValidationTest {
         assertNotNull(ghNode, "trailmap-config.yml must have a 'graphhopper' top-level key");
 
         GraphHopperConfig config = yamlMapper.treeToValue(ghNode, GraphHopperConfig.class);
-        config.putObject("graph.location", GRAPH_LOCATION);
-        config.putObject("datareader.file", OSM_FILE);
+        config.putObject("graph.location", graphLocation);
 
         hopper = new TrailmapGraphHopper();
         hopper.setImportRegistry(new TrailmapImportRegistry());
         hopper.setAllowWrites(false);
         hopper.init(config);
         hopper.importOrLoad();
+        TestDatasets.assertDataDate(hopper, DATASET);
 
         BaseGraph baseGraph = hopper.getBaseGraph();
         TranslationMap translationMap = hopper.getTranslationMap();

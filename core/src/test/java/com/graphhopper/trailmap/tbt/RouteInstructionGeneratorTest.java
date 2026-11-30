@@ -29,6 +29,7 @@ import com.graphhopper.trailmap.shared.PredictedSurface;
 import com.graphhopper.trailmap.shared.GravelScaleNum;
 import com.graphhopper.trailmap.TrailmapGraphHopper;
 import com.graphhopper.trailmap.shared.TrailmapImportRegistry;
+import com.graphhopper.trailmap.testdata.TestDatasets;
 import com.graphhopper.routing.InstructionsHelper;
 import com.graphhopper.routing.Path;
 import com.graphhopper.routing.weighting.Weighting;
@@ -46,14 +47,13 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Integration test for RouteInstructionGenerator using the Finland graph data.
  * <p>
- * Requires the pre-built graph cache at ../../data/graph-cache (built from finland_3.osm.pbf).
- * Skipped automatically if the graph cache is not available.
+ * Runs on the Finland fixture dataset fi-2026-09-27 (docs/testing/DATASETS.md), resolved by TestDatasets.
+ * Skipped automatically if that graph is not available (fails with -Dtestdata.strict=true).
  */
 public class RouteInstructionGeneratorTest {
 
     // Paths relative to core/ (maven working directory)
-    private static final String GRAPH_LOCATION = "../../data/graph-cache";
-    private static final String OSM_FILE = "../../data/finland_3.osm.pbf";
+    private static final String DATASET = "fi-2026-09-27";
     private static final String CONFIG_FILE = "../trailmap-config.yml";
 
     // Test route: Tampere area
@@ -66,9 +66,7 @@ public class RouteInstructionGeneratorTest {
 
     @BeforeAll
     static void setup() throws Exception {
-        File graphDir = new File(GRAPH_LOCATION);
-        Assumptions.assumeTrue(graphDir.exists() && graphDir.isDirectory(),
-                "Graph cache not found at " + graphDir.getAbsolutePath() + " — skipping integration tests");
+        String graphLocation = TestDatasets.graph(DATASET).location;
 
         // Parse the Dropwizard YAML config and extract the 'graphhopper' subtree
         ObjectMapper yamlMapper = new ObjectMapper(new YAMLFactory());
@@ -82,14 +80,14 @@ public class RouteInstructionGeneratorTest {
         GraphHopperConfig config = yamlMapper.treeToValue(ghNode, GraphHopperConfig.class);
 
         // Override paths for the test environment
-        config.putObject("graph.location", GRAPH_LOCATION);
-        config.putObject("datareader.file", OSM_FILE);
+        config.putObject("graph.location", graphLocation);
 
         hopper = new TrailmapGraphHopper();
         hopper.setImportRegistry(new TrailmapImportRegistry());
         hopper.setAllowWrites(false);
         hopper.init(config);
         hopper.importOrLoad();
+        TestDatasets.assertDataDate(hopper, DATASET);
     }
 
     @AfterAll

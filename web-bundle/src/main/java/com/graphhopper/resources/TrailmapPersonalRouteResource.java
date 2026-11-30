@@ -12,6 +12,7 @@ import com.graphhopper.http.ProfileResolver;
 import com.graphhopper.jackson.MultiException;
 import com.graphhopper.jackson.ResponsePathSerializer;
 import com.graphhopper.trailmap.personal.AltRouteVias;
+import com.graphhopper.trailmap.personal.CellDiskCache;
 import com.graphhopper.trailmap.personal.DirCellSource;
 import com.graphhopper.trailmap.personal.FirebaseTokenVerifier;
 import com.graphhopper.trailmap.personal.PersonalCellGrid;
@@ -70,14 +71,19 @@ import static com.graphhopper.util.Parameters.Routing.INSTRUCTIONS;
  * <ul>
  * <li>{@code personal_routing.cells_source}: the activity service's internal cells URL (production), with the shared
  * secret in the environment variable named by {@code personal_routing.cells_secret_env} ({@code GH_CELLS_SECRET});
- * the disk copy in {@code personal_routing.cells_disk_dir} (none if unset), kept {@code personal_routing.cells_disk_days}
- * (30) days after its last use; one fetch (headers and body) takes at most {@code personal_routing.cells_timeout_ms}
- * (4000), after which the disk copy or plain routing answers; an empty secret answers 503 and logs an error;</li>
+ * the disk copy in {@code personal_routing.cells_disk_dir} (none if unset), served at most
+ * {@code personal_routing.cells_disk_days} (7, at most 7) days after the activity service last confirmed it and kept
+ * within {@code personal_routing.cells_disk_mb} (512 MiB); its clean-up starts with the server
+ * ({@link TrailmapPersonalCellsStart}), whatever the source and the secret; one fetch (headers and body) takes at most
+ * {@code personal_routing.cells_timeout_ms} (4000), after which the disk copy or plain routing answers; an empty secret
+ * answers 503 and logs an error;</li>
  * <li>{@code personal_routing.cells_dir}: local files {@code <cells_dir>/<user>/<set>.csv} (previewer, tests).</li>
  * </ul>
  * {@code personal_routing.previewer} (default: true with cells_dir, false with cells_source),
  * {@code personal_routing.firebase_project} ({@code trailmapv2}), {@code personal_routing.cache_minutes} (5: a user's
- * cells are dropped after 5 idle minutes, even without further requests), {@code personal_routing.max_users} (8).
+ * cells are dropped after 5 idle minutes, even without further requests), {@code personal_routing.cache_max_minutes}
+ * (30, at most 60: a user who keeps routing has the cells reloaded, and so revalidated, after that long),
+ * {@code personal_routing.max_users} (8).
  *
  * <p>Re-create via points: every path the user's history or bit_of_new generated carries {@code via_points} such that
  * plain {@code /route} [A, ...via_points, B] rides it again, as the app rebuilds a saved segment
@@ -103,8 +109,10 @@ public class TrailmapPersonalRouteResource {
     /** One store per GraphHopper instance; resources are created per request. */
     private static volatile PersonalStore store;
     private static volatile GraphHopper storeOwner;
-    /** The cells source settings the store was made for. */
+    /** The cells source settings the store was made for (effective values). */
     private static volatile String storeKey;
+    /** The disk cache the store's source was made with; another one (replaced, closed) means a new store. */
+    private static volatile CellDiskCache storeCache;
     /** One token check per Firebase project; tests may replace it. */
     private static volatile FirebaseTokenVerifier verifier;
     private static volatile String verifierProject;
@@ -158,26 +166,45 @@ public class TrailmapPersonalRouteResource {
             throw new NotFoundException("not available on this server");
     }
 
+    private long ttlMillis() {
+        return config.asPMap().getLong("personal_routing.cache_minutes", 5) * 60_000L;
+    }
+
+    private int maxUsers() {
+        return config.asPMap().getInt("personal_routing.max_users", 8);
+    }
+
+    private long timeoutMillis() {
+        // well inside the web client's own 15 s route timeout, so a stalled service still lets the route answer
+        return config.asPMap().getLong("personal_routing.cells_timeout_ms", 4_000);
+    }
+
     private PersonalStore store() {
         PersonalStore s = store;
-        String key = String.join("|", cellsDir(), cellsSource(), config.getString("personal_routing.cells_disk_dir", ""),
-                config.getString("personal_routing.cells_secret_env", ""), config.getString("personal_routing.cells_timeout_ms", ""));
-        if (s != null && storeOwner == graphHopper && key.equals(storeKey)) return s;
+        // the disk cache first: it also starts the clean-up if the start hook did not (tests, a failed hook)
+        CellDiskCache cache = TrailmapPersonalCellsStart.diskCache(config);
+        // the effective values, so any change of a setting that the store or its source uses makes a new store
+        String key = String.join("|", cellsDir(), cellsSource(), config.getString("personal_routing.cells_disk_dir", "").trim(),
+                config.getString("personal_routing.cells_secret_env", "GH_CELLS_SECRET"), String.valueOf(timeoutMillis()),
+                String.valueOf(ttlMillis()), String.valueOf(TrailmapPersonalCellsStart.cacheMaxMinutes(config)),
+                String.valueOf(maxUsers()), String.valueOf(TrailmapPersonalCellsStart.diskDays(config)),
+                String.valueOf(TrailmapPersonalCellsStart.diskMb(config)));
+        if (s != null && storeOwner == graphHopper && key.equals(storeKey) && cache == storeCache) return s;
         synchronized (TrailmapPersonalRouteResource.class) {
-            if (store == null || storeOwner != graphHopper || !key.equals(storeKey)) {
-                long ttl = config.asPMap().getLong("personal_routing.cache_minutes", 5) * 60_000L;
-                int maxUsers = config.asPMap().getInt("personal_routing.max_users", 8);
-                PersonalCellSource source = cellSource();
+            if (store == null || storeOwner != graphHopper || !key.equals(storeKey) || cache != storeCache) {
+                PersonalCellSource source = cellSource(cache);
                 if (store != null) store.close();
-                store = new PersonalStore(source, graphHopper.getBaseGraph(), ttl, maxUsers);
+                store = new PersonalStore(source, graphHopper.getBaseGraph(), ttlMillis(),
+                        TrailmapPersonalCellsStart.cacheMaxMinutes(config) * 60_000L, maxUsers());
                 storeOwner = graphHopper;
                 storeKey = key;
+                storeCache = cache;
             }
             return store;
         }
     }
 
-    private PersonalCellSource cellSource() {
+    private PersonalCellSource cellSource(CellDiskCache cache) {
         String dir = cellsDir(), url = cellsSource();
         if (!dir.isEmpty() && !url.isEmpty())
             throw new IllegalStateException("set only one of personal_routing.cells_dir and personal_routing.cells_source");
@@ -192,13 +219,9 @@ public class TrailmapPersonalRouteResource {
                     .entity(Map.of("message", "personal routing is not configured on this server"))
                     .type(MediaType.APPLICATION_JSON).build());
         }
-        String disk = config.getString("personal_routing.cells_disk_dir", "").trim();
-        long diskDays = config.asPMap().getLong("personal_routing.cells_disk_days", 30);
-        // well inside the web client's own 15 s route timeout, so a stalled service still lets the route answer
-        long timeoutMs = config.asPMap().getLong("personal_routing.cells_timeout_ms", 4_000);
-        LOGGER.info("personal: cells from {} (disk copy {}, {} days, timeout {} ms)", url, disk.isEmpty() ? "none" : disk, diskDays, timeoutMs);
-        return new RemoteCellSource(url, secret, disk.isEmpty() ? null : Paths.get(disk),
-                diskDays * 86_400_000L, Duration.ofMillis(Math.min(3_000, timeoutMs)), Duration.ofMillis(timeoutMs));
+        long timeoutMs = timeoutMillis();
+        LOGGER.info("personal: cells from {} (disk copy {}, timeout {} ms)", url, cache == null ? "none" : cache.dir(), timeoutMs);
+        return new RemoteCellSource(url, secret, cache, Duration.ofMillis(Math.min(3_000, timeoutMs)), Duration.ofMillis(timeoutMs));
     }
 
     private FirebaseTokenVerifier verifier() {

@@ -10,20 +10,24 @@ import com.graphhopper.jackson.GraphHopperModule;
 import com.graphhopper.jackson.Jackson;
 import com.graphhopper.trailmap.TrailmapGraphHopper;
 import com.graphhopper.trailmap.shared.TrailmapImportRegistry;
+import com.graphhopper.trailmap.testdata.TestDatasets;
 import com.graphhopper.util.CustomModel;
 
 import java.io.File;
 import java.io.FileInputStream;
 
 /**
- * Opens the local graph cache READ-ONLY for {@code /fix_route} tests (never imports, never writes —
- * the cache belongs to the owner). Same setup as the {@code /convert_track} validation tests.
+ * Opens a graph READ-ONLY for {@code /fix_route} tests (never imports, never writes). Same setup as the
+ * {@code /convert_track} validation tests.
+ *
+ * <p>Runs on the Finland fixture dataset fi-2026-09-27 (docs/testing/DATASETS.md), resolved by TestDatasets.
+ * {@code -Dfix.graph=<dir>} overrides it (e.g. the barrier S1 graph); then the dataset's data-date check is skipped.
  */
 final class FixRouteTestGraph {
 
+    static final String DATASET = "fi-2026-09-27";
     // barrier/impl experiment: -Dfix.graph / -Dfix.config point the tests at the S1 graph (read-only)
-    static final String GRAPH_LOCATION = System.getProperty("fix.graph", "../../data/graph-cache");
-    static final String OSM_FILE = "../../data/finland_4.osm.pbf";
+    static final String GRAPH_OVERRIDE = System.getProperty("fix.graph");
     static final String CONFIG_FILE = System.getProperty("fix.config", "../trailmap-config.yml");
 
     private static final ObjectMapper GH_JSON = Jackson.newObjectMapper();
@@ -31,8 +35,13 @@ final class FixRouteTestGraph {
     private FixRouteTestGraph() {
     }
 
+    /** The override, else the dataset's graph (TestDatasets skips, or fails in strict mode, if it is missing). */
+    static String graphLocation() {
+        return GRAPH_OVERRIDE != null ? GRAPH_OVERRIDE : TestDatasets.graph(DATASET).location;
+    }
+
     static boolean available() {
-        return new File(GRAPH_LOCATION, "properties").isFile();
+        return new File(graphLocation(), "properties").isFile();
     }
 
     static GraphHopper open() throws Exception {
@@ -41,13 +50,13 @@ final class FixRouteTestGraph {
         yaml.registerModule(new GraphHopperModule());
         JsonNode gh = yaml.readTree(new FileInputStream(CONFIG_FILE)).get("graphhopper");
         GraphHopperConfig config = yaml.treeToValue(gh, GraphHopperConfig.class);
-        config.putObject("graph.location", GRAPH_LOCATION);
-        config.putObject("datareader.file", OSM_FILE);
+        config.putObject("graph.location", graphLocation());
         GraphHopper hopper = new TrailmapGraphHopper();
         hopper.setImportRegistry(new TrailmapImportRegistry());
         hopper.setAllowWrites(false);
         hopper.init(config);
-        if (!hopper.load()) throw new IllegalStateException("graph cache could not be loaded (never imported by tests)");
+        if (!hopper.load()) throw new IllegalStateException("graph could not be loaded (never imported by tests)");
+        if (GRAPH_OVERRIDE == null) TestDatasets.assertDataDate(hopper, DATASET);
         return hopper;
     }
 
